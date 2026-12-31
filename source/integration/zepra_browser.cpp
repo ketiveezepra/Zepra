@@ -414,6 +414,8 @@ struct Tab {
     // The navigation under way was a page's own, with no click or key from
     // the user: a file it turns out to be is not saved until the user allows it
     bool navigationGestureless = false;
+    // The page that started it is sandboxed without allow-downloads
+    bool navigationMayNotDownload = false;
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -845,8 +847,19 @@ static int frontTabId();
 /// The tab of a page (a tab's id is its own). Safe to call from any thread.
 static int tabOfPage(int pageId);
 static std::string cookieInitiator(int pageId, const std::string& initiator);
+/// The sandbox of a page: a frame's from its element, the pages around it and
+/// its answer, a tab's from its answer's Content-Security-Policy
+struct PageSandbox {
+    Zepra::WebCore::FrameSandbox flags;
+    ZepraBrowser::FramePolicy::SandboxLimits limits;   // what the browser alone has to know
+};
+/// ... of the document the page shows
+static PageSandbox sandboxOf(int pageId);
+/// ... of the document the tab in place is about to parse
+static PageSandbox nextTabSandbox();
+static void tabDocumentCommitted(int tabId, const PageSandbox& sandbox);
 static bool frameHasOpaqueOrigin();
-/// The sandbox of the frame in place has no allow-scripts
+/// The sandbox of the page in place has no allow-scripts
 static bool frameForbidsScripts();
 /// How far the page in place is scrolled, and where its viewport starts in
 /// the coordinates its boxes are painted at
@@ -939,6 +952,12 @@ static std::string jarInitiator(ZepraBrowser::Broker::Requester requester, const
 static std::string pageInitiator() {
     if (frameHasOpaqueOrigin()) return ZepraBrowser::Security::kOpaqueInitiator;
     return g_currentUrl.rfind("zepra:", 0) == 0 ? std::string() : g_currentUrl;
+}
+
+/// ... for where a tab's page sends its tab: script in the address runs in the
+/// page itself, which its URL names also when its origin is opaque
+static std::string navigationInitiator(const std::string& url) {
+    return !g_frame && ZepraBrowser::Security::schemeOf(url) == "javascript" ? g_currentUrl : pageInitiator();
 }
 
 // Records every request of every tab into that tab's monitor. WebCore's
@@ -2445,6 +2464,7 @@ struct PageLoad {
     std::unique_ptr<DOMDocument> lookahead;
     bool scriptsStarted = false;             // advanceParsing ran once
     bool fromPost = false, userActed = false;   // a tab's page: what Tab will say of it
+    PageSandbox sandbox;                     // a tab's page: its own, once it is shown
 };
 static std::unordered_map<int, PageLoad> g_pageLoads;
 static bool nextPageWaits(int tabId) {
@@ -2765,6 +2785,7 @@ void parseWithWebCore(const std::string& html) {
         load.fromPost = tab->nextFromPost;
         load.userActed = tab->nextUserActed;
     }
+    if (!g_frame) load.sandbox = nextTabSandbox();   // (the page still shown has another)
 
     // The document's own parser runs up to its first script now; scripts
     // then run as it reaches them (ScriptContext::advanceParsing), each
@@ -2775,7 +2796,7 @@ void parseWithWebCore(const std::string& html) {
         return v && *v && *v != '0';
     }();
     // Without scripts the content of <noscript> is part of the page
-    const bool scripting = !frameForbidsScripts();
+    const bool scripting = !(g_frame ? frameForbidsScripts() : load.sandbox.flags.scripts);
     if (parseWhole) {
         HTMLParser parser;
         load.document = parser.parse(html, scripting);
@@ -2801,7 +2822,7 @@ void parseWithWebCore(const std::string& html) {
     // Preload scan: every sheet and script the document names, requested
     // now and in parallel (render-blocking sheets first); the loads below
     // find them on the way or done
-    const FrameToken token = load.token = registerDocument();
+    const FrameToken token = load.token = registerDocument(g_frame ? frameHasOpaqueOrigin() : load.sandbox.flags.opaqueOrigin);
     size_t sheets = 0, scripts = 0;
     bool hasStyleElement = false;
     {
@@ -2885,6 +2906,7 @@ static bool frameWaitsForScripts(bool parsed);
 static void connectFrameScripts();
 static bool frameHasOpaqueOrigin();
 static bool frameForbidsForms();
+static bool frameMayNotOpenTabs(int pageId, const std::string& url);
 static std::string frameDocumentUrl();
 static Zepra::WebCore::PageGeometry* geometryOfPage();
 static bool frameTargeted(int pageId, const std::string& target);
@@ -2908,7 +2930,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     }
     documentCommitted(tabId, load.token);
     // The pages in the old page's frames, and what they share with it, go as one
-    if (!g_frame) dropPagesOfTab(tabId, g_document, g_cssEngine, g_layoutRoot, g_scriptContext);
+    if (!g_frame) {
+        dropPagesOfTab(tabId, g_document, g_cssEngine, g_layoutRoot, g_scriptContext);
+        tabDocumentCommitted(tabId, load.sandbox);
+    }
     updateMediaViewport();
     Zepra::WebCore::clearContainers();  // the old page's elements are going
     // CRITICAL: Cancel this tab's pending image loads before clearing its layout boxes
@@ -3114,7 +3139,7 @@ static void startPageScripts(int pageId, PageLoad& load) {
     g_scriptContext->setSubmitHandler([pageId, documentId, framed, pageTabId, pageUrl = g_currentUrl,
                                        forbidden = frameForbidsForms()](const Zepra::WebCore::FormSubmission& form) {
         if (forbidden) {
-            std::cerr << "[Security] a sandboxed frame may not submit forms" << std::endl;
+            std::cerr << "[Security] a sandboxed page may not submit forms" << std::endl;
             return;
         }
         if (framed && !frameShowsDocument(pageId, documentId)) return;   // the form's page is gone
@@ -3127,6 +3152,7 @@ static void startPageScripts(int pageId, PageLoad& load) {
                 submitToFrame(pageId, Zepra::WebCore::formSubmissionUrl(action, form.body), form.target, nullptr, true);
             return;
         }
+        if (form.target == "_blank" && frameMayNotOpenTabs(pageId, action)) return;
         // A new tab needs a click or key press, as window.open does (RELEASE-HOOK WP5)
         if (form.target == "_blank" && !mayOpenPopup(pageTabId, pageUrl)) {
             if (form.method != "post") notePopupBlocked(pageTabId, Zepra::WebCore::formSubmissionUrl(action, form.body));
@@ -3194,7 +3220,7 @@ static void startPageScripts(int pageId, PageLoad& load) {
         // of the user's, leaves no history entry (HTML 7.2.4)
         const bool replace = request.kind != Zepra::WebCore::NavigationKind::Assign ||
                              (!documentLoaded(pageId) && !ZepraBrowser::UA::hasTransientActivation(pageId));
-        g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator(), replace};
+        g_pendingScriptNavigation = {request.url, pageTabId, navigationInitiator(request.url), replace};
     });
 
     // alert/confirm/prompt, window.open, navigator.userActivation (RELEASE-HOOK WP5)
@@ -7236,12 +7262,16 @@ void render() {
                 }
                 continue;
             }
+            if (result.download && loadTab->navigationMayNotDownload) {
+                logToTab(loadTab->id, "error", "A sandboxed page may not download " + result.url);
+            }
             if (result.download) {
                 // A file, not a page: save it (unless the site may not
                 // download), and the tab stays on the page it showed. One a
                 // page started with no click or key waits for the user's
                 // Allow (RELEASE-HOOK WP5).
-                bool allowed = siteAllowsDownloads(result.url);
+                const bool sandboxed = loadTab->navigationMayNotDownload;
+                bool allowed = !sandboxed && siteAllowsDownloads(result.url);
                 const bool ask = allowed && loadTab->navigationGestureless;
                 if (ask) {
                     DownloadRequest request;
@@ -7257,7 +7287,7 @@ void render() {
                 } else if (allowed) {
                     g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
                                              std::move(result.content));
-                } else if (!ask) {
+                } else if (!ask && !sandboxed) {
                     showNotice("Download blocked: " + siteOfUrl(result.url) + " may not download files");
                 }
                 loadTab->navigationGestureless = false;
@@ -7357,7 +7387,10 @@ void render() {
                     parseWithWebCore(html);
 #endif
                 } else if (isImage) {
-                    std::string imgHtml = ZepraBrowser::UI::getImageViewerHTML(loadedTitle, loadedUrl);
+                    // (what a sandboxed page asks for goes without SameSite cookies: it gets the bytes that came)
+                    std::string imgHtml = ZepraBrowser::UI::getImageViewerHTML(
+                        loadedTitle, nextTabSandbox().flags.opaqueOrigin
+                                         ? "data:" + getContentType(ext) + ";base64," + base64Of(loadedContent) : loadedUrl);
                     g_pageContent = imgHtml;
 #ifdef USE_WEBCORE
                     parseWithWebCore(imgHtml);
@@ -8545,7 +8578,11 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     if (!g_sessionHistoryNavigation && !confirmLeavingPage()) return;
     // A download this navigation turns into needs a gesture when a page started it
     const bool gestureless = downloadNeedsConsent(initiator);
-    if (Tab* t = activeTab()) t->navigationGestureless = gestureless;
+    const bool mayNotDownload = !initiator.empty() && sandboxOf(g_activeTabId).limits.downloads;
+    if (Tab* t = activeTab()) {
+        t->navigationGestureless = gestureless;
+        t->navigationMayNotDownload = mayNotDownload;
+    }
     g_contextMenu.hide();
     clearPageSelection();
     resetFindBar();
@@ -8599,6 +8636,10 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     // (media Zepra can play opens in its player instead)
     if (!post && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
         ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
+        if (mayNotDownload) {
+            logToTab(g_activeTabId, "error", "A sandboxed page may not download " + url);
+            return;
+        }
         // A page's script, meta refresh or timer: the user allows it first (RELEASE-HOOK WP5)
         if (gestureless) {
             DownloadRequest request;
@@ -9053,7 +9094,7 @@ static void followLinkTo(const std::string& href, const std::string& target, con
         std::cout << "[Browser] link " << targetUrl << " (target=" << target << ")" << std::endl;
     }
     if (targetUrl.empty()) return;   // nothing to go to (an href relative to about:blank)
-    const std::string initiator = g_currentUrl;
+    const std::string initiator = frameHasOpaqueOrigin() ? navigationInitiator(targetUrl) : g_currentUrl;
     const bool newTabKey = ZepraBrowser::Shortcuts::kMac ? mods.meta : mods.ctrl;
     if (g_frame || (!newTabKey && frameTargeted(g_activeTabId, target))) {
         // In a frame, or into one
@@ -9061,6 +9102,8 @@ static void followLinkTo(const std::string& href, const std::string& target, con
         followFrameLink(href, targetUrl, target, newTab, mods.shift);
         return;
     }
+    const bool blank = newTabKey || strcasecmp(target.c_str(), "_blank") == 0;
+    if (blank && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript" && frameMayNotOpenTabs(g_activeTabId, targetUrl)) return;
     if (newTabKey && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
         if (mods.shift) openNewTab(targetUrl, nullptr, initiator);
         else openBackgroundTab(targetUrl, initiator, g_activeTabId);
