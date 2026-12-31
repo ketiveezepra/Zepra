@@ -12,7 +12,9 @@
 #include <gtest/gtest.h>
 
 #include "browser/dom.hpp"
+#include "bytecode/bytecode_generator.hpp"
 #include "css/css_engine.hpp"
+#include "heap/heap.hpp"
 #include "html/html_parser.hpp"
 #include "networking/cookie_manager.hpp"
 #include "scripting/dom_bindings.hpp"
@@ -1202,4 +1204,58 @@ TEST(FramesWithoutAHost, AWindowIsItsOwnParent) {
     script.processTimers();
     EXPECT_EQ(script.evaluate("got", "x.js").value, "1https://a.testtrue");
     EXPECT_FALSE(script.sharedWithOtherFrames());
+}
+
+// Zepra's own scripts are compiled for the first page of a thread only. What
+// they make in each page is that page's own all the same.
+TEST(OwnScripts, PagesShareTheCodeAndNothingElse) {
+    using Zepra::Runtime::CellHeap;
+    struct Page {
+        std::unique_ptr<DOMDocument> document = HTMLParser().parse("<html><body><p id=p></p></body></html>");
+        ScriptContext script;
+        Page() {
+            script.initialize(document.get());
+            script.setPageUrl("https://a.test/");
+        }
+        std::string eval(const std::string& code) {
+            const ScriptResult result = script.evaluate(code, "x.js");
+            return result.success ? result.value : result.error;
+        }
+    };
+    // Interfaces written in script, each from another of the scripts
+    const std::string made = "[typeof structuredClone, new Headers({a: 1}).get('a'), new URLSearchParams('a=1&b=2').get('b'),"
+                             " new DOMRect(1, 2, 3, 4).right, typeof EventSource, typeof WebSocket, typeof indexedDB.open,"
+                             " localStorage.getItem('none')].join()";
+    const bool flushed = Zepra::Bytecode::bytecodeFlushEnabled();
+    const unsigned age = Zepra::Bytecode::bytecodeFlushAge();
+    Zepra::Bytecode::setBytecodeFlushing(true, 2);
+
+    auto first = std::make_unique<Page>();
+    const std::string expected = first->eval(made);
+    EXPECT_EQ(expected, "function,1,2,4,function,function,function,");
+    const size_t compiled = ScriptContext::ownScriptsCompiled();
+    EXPECT_GT(compiled, 0u);
+
+    Page second;
+    EXPECT_EQ(ScriptContext::ownScriptsCompiled(), compiled);
+    EXPECT_EQ(second.eval(made), expected);
+
+    // What one page changes is not seen in the other
+    first->eval("Headers.prototype.get = () => 'changed'; Headers.mine = 1; DOMRect.prototype.extra = 1;"
+                "Object.prototype.leak = 1; TypeError.prototype.name = 'Changed';");
+    EXPECT_EQ(second.eval("[new Headers({a: 1}).get('a'), Headers.mine, new DOMRect().extra, ({}).leak].join()"), "1,,,");
+    // Errors its functions throw are of its own realm
+    EXPECT_EQ(second.eval("try { new URLSearchParams([['a']]); 'none' } catch (e) { [e instanceof TypeError, e.name].join() }"), "true,TypeError");
+
+    // The page that compiled them goes, and the code no one called lately
+    first.reset();
+    CellHeap& heap = CellHeap::current();
+    while (!heap.collectClosedRealms(1000)) {}
+    for (int i = 0; i < 6; ++i) heap.collect(CellHeap::Kind::Major);
+    heap.finalizeAll();
+    EXPECT_EQ(second.eval(made), expected);
+    Page third;
+    EXPECT_EQ(ScriptContext::ownScriptsCompiled(), compiled);
+    EXPECT_EQ(third.eval(made), expected);
+    Zepra::Bytecode::setBytecodeFlushing(flushed, age);
 }

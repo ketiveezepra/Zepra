@@ -252,6 +252,9 @@ public:
     /// them once all have run, for at most `budgetMs`. True when none is left.
     bool finalizeSome(double budgetMs = kFinalizeSliceMs);
     void finalizeAll() { finalizeSome(1e18); }
+    /// Gives back the list of dead cells, kept for the next collection: after
+    /// a large one it is 12 MB
+    void releaseSpareMemory();
     size_t pendingFinalization() const { return doomed_.size() - doomedFreed_; }
     static constexpr double kFinalizeSliceMs = 1.0;
 

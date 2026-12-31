@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "bytecode/bytecode_generator.hpp"
 #include "browser/dom.hpp"
 #include "html/html_parser.hpp"
 #include "heap/heap.hpp"
@@ -525,11 +526,20 @@ void freeClosedRealms() {
     while (!CellHeap::current().collectClosedRealms()) {}
 }
 
+// The cells once closed pages are freed, and with them what the pages compiled
+// of Zepra's own scripts: they share that code, and it goes when no call has
+// used it for a few major collections
+size_t cellsAtRest() {
+    freeClosedRealms();
+    for (unsigned i = 0; i < Zepra::Bytecode::bytecodeFlushAge() + 2; ++i) CellHeap::current().collect(CellHeap::Kind::Major);
+    CellHeap::current().finalizeAll();
+    return CellHeap::current().cellCount();
+}
+
 // The cells of a process with no page in it
 size_t cellsWithNoPage() {
     { Page warmUp; }   // anything made once per process exists now
-    freeClosedRealms();
-    return CellHeap::current().cellCount();
+    return cellsAtRest();
 }
 
 bool canFree() { return CellHeap::current().freeingEnabled() && !CellHeap::verifyMode(); }
@@ -591,6 +601,10 @@ struct BusyPage : Page {
 
 TEST(ClosedPage, FreesEveryObjectOfAnEmptyPage) {
     if (!canFree()) GTEST_SKIP();
+    // While the code that pages share stays, closing one frees all else at once
+    const bool flushed = Zepra::Bytecode::bytecodeFlushEnabled();
+    const unsigned age = Zepra::Bytecode::bytecodeFlushAge();
+    Zepra::Bytecode::setBytecodeFlushing(false, age);
     const size_t none = cellsWithNoPage();
     auto page = std::make_unique<Page>();
     EXPECT_GT(CellHeap::current().cellCount(), none + 1000);
@@ -599,6 +613,7 @@ TEST(ClosedPage, FreesEveryObjectOfAnEmptyPage) {
     freeClosedRealms();
     EXPECT_FALSE(CellHeap::current().hasClosedRealm());
     EXPECT_EQ(CellHeap::current().cellCount(), none);
+    Zepra::Bytecode::setBytecodeFlushing(flushed, age);
 }
 
 TEST(ClosedPage, FreesEverythingWithTimersFetchesWorkersAndObserversPending) {
@@ -611,13 +626,11 @@ TEST(ClosedPage, FreesEverythingWithTimersFetchesWorkersAndObserversPending) {
         fetches = page.fetches;
         scripts = page.scripts;
     }
-    freeClosedRealms();
-    EXPECT_EQ(CellHeap::current().cellCount(), none);
+    EXPECT_EQ(cellsAtRest(), none);
     // The network answers after the page has gone
     for (auto& done : fetches) done({});
     for (auto& done : scripts) done({});
-    freeClosedRealms();
-    EXPECT_EQ(CellHeap::current().cellCount(), none);
+    EXPECT_EQ(cellsAtRest(), none);
 }
 
 // =============================================================================
@@ -931,8 +944,7 @@ TEST(ClosedPage, FreesPortsSharedWithAWorkerAndMessagesOnTheirWay) {
         page.eval("var d = new MessageChannel(), f = new MessageChannel(); d.port1.postMessage(0, [f.port1]);"
                   "w.postMessage(0, [d.port2]); c.port1.postMessage(5); f.port2.postMessage(6);");
     }
-    freeClosedRealms();
-    EXPECT_EQ(CellHeap::current().cellCount(), none);
+    EXPECT_EQ(cellsAtRest(), none);
 }
 
 // The browser makes the new page's context before it drops the old one
@@ -958,8 +970,7 @@ TEST(ClosedPage, NavigatingAwayFreesTheOldPageAndKeepsTheNewOne) {
     CellHeap::current().collect(CellHeap::Kind::Major);
     EXPECT_EQ(next->eval("eval('(function () { return new Map([[1, big.length]]).get(1); })')()"), "2000");
     next.reset();
-    freeClosedRealms();
-    EXPECT_EQ(CellHeap::current().cellCount(), none);
+    EXPECT_EQ(cellsAtRest(), none);
 }
 
 // A terminated worker's VM goes while its page stays
