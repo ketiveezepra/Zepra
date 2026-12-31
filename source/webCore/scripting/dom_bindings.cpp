@@ -3233,7 +3233,7 @@ void DOMBindings::installDocumentInterface() {
         }));
     accessor(p, "readyState", on<DOMDocument>("readyState", [this](DOMDocument&, const Info&) { return str(readyState_); }));
     auto pageUrl = [this]() {
-        Value url = vm_->getGlobal("__pageUrl__");
+        Value url = vm_->getGlobal("__zepraPageUrl");
         return url.isString() ? url.toString() : std::string();
     };
     accessor(p, "URL", on<DOMDocument>("URL", [pageUrl](DOMDocument&, const Info&) { return str(pageUrl()); }));
@@ -4233,13 +4233,12 @@ void DOMBindings::installEvents() {
 }
 
 EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const Value& init) {
-    static const double origin = nowMs();
     // Native code holds the event only while it dispatches it, which is no
     // task boundary
     auto* e = Zepra::Runtime::collectable(new EventObject());
     e->setPrototype(proto);
     e->type = type;
-    e->timeStamp = nowMs() - origin;
+    e->timeStamp = nowMs() - timeOriginMs_;
     // Defaults of the subclass members a page may read
     if (proto != eventProto_) {
         e->set("detail", proto == mouseEventProto_ || proto == dragEventProto_ ? Value::number(0) : Value::null());

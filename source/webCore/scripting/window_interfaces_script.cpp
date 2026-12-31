@@ -54,7 +54,7 @@ const char* windowInterfacesScript() {
   // ---- navigator ----
   var nav = window.navigator;
   if (nav) {
-    var navProps = { languages: Object.freeze([nav.language || 'en-US', 'en']), hardwareConcurrency: 4, maxTouchPoints: 0,
+    var navProps = { languages: Object.freeze([nav.language || 'en-US', 'en']), maxTouchPoints: 0,
                      webdriver: false, onLine: true, doNotTrack: null, pdfViewerEnabled: false };
     for (var key in navProps) {
       if (!(key in nav)) Object.defineProperty(nav, key, { value: navProps[key], writable: false, enumerable: true, configurable: true });
@@ -160,10 +160,44 @@ const char* windowInterfacesScript() {
   var status = '';
   if (!('status' in window)) getter(window, 'status', function () { return status; }, function (v) { status = String(v); });
 
-  // ---- User Timing and the Performance Timeline ----
-  // Marks and measures are kept, and PerformanceObserver hears of them; the
-  // browser records no entries of its own yet (resource, paint, longtask)
+  // ---- Navigation Timing's older half: performance.timing and .navigation ----
   var perf = window.performance;
+  var loadTimes = perf && perf.loadTimes;   // the browser's own (script_context.cpp)
+  if (perf) delete perf.loadTimes;
+  var steps = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart',
+               'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+               'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+  if (loadTimes && !has('PerformanceTiming')) {
+    var values = function (members) {
+      for (var k in members) members[k] = { get: members[k] };
+      Object.defineProperty(members, 'toJSON', { enumerable: true, value: { writable: true, value: function toJSON() {
+        var o = {};
+        for (var k in this) if (typeof this[k] !== 'function') o[k] = this[k];
+        return o;
+      } } });
+      return members;
+    };
+    // Whole milliseconds since 1970; 0 for a step that has not happened
+    var since1970 = { navigationStart: function () { return Math.floor(perf.timeOrigin); } };
+    ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd'].forEach(function (k) { since1970[k] = function () { return 0; }; });
+    steps.forEach(function (k) {
+      since1970[k] = function () { var at = loadTimes()[k]; return at === undefined ? 0 : Math.floor(perf.timeOrigin + at); };
+    });
+    var timing = Object.create(single('PerformanceTiming', values(since1970)).prototype);
+    var navigation = Object.create(single('PerformanceNavigation', values({
+      type: function () { return loadTimes().reload ? 1 : 0; }, redirectCount: function () { return 0; }
+    })).prototype);
+    [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORWARD', 2], ['TYPE_RESERVED', 255]].forEach(function (c) {
+      [PerformanceNavigation, PerformanceNavigation.prototype].forEach(function (o) { Object.defineProperty(o, c[0], { value: c[1], enumerable: true }); });
+    });
+    Object.defineProperty(perf, 'timing', { value: timing, enumerable: true, configurable: true });
+    Object.defineProperty(perf, 'navigation', { value: navigation, enumerable: true, configurable: true });
+  }
+
+  // ---- User Timing and the Performance Timeline ----
+  // Marks and measures are kept, and PerformanceObserver hears of them; of
+  // its own entries the browser has the page's navigation (no resource,
+  // paint or longtask yet)
   if (perf && !has('PerformanceEntry')) {
     var entries = [], observers = [], delivering = false;
     var entryClass = function (name, parent) {
@@ -202,17 +236,43 @@ const char* windowInterfacesScript() {
     var PerformanceMeasure = entryClass('PerformanceMeasure', PerformanceEntry);
     field(PerformanceMark, 'detail');
     field(PerformanceMeasure, 'detail');
+    if (loadTimes) {
+      var PerformanceResourceTiming = entryClass('PerformanceResourceTiming', PerformanceEntry);
+      var PerformanceNavigationTiming = entryClass('PerformanceNavigationTiming', PerformanceResourceTiming);
+      var timesOf = function (entry) { if (entry !== visit) throw new TypeError('Illegal invocation'); return loadTimes(); };
+      var step = function (C, name) { getter(C.prototype, name, function () { return timesOf(this)[name] || 0; }); };
+      ['workerStart', 'redirectStart', 'redirectEnd'].concat(steps.slice(0, 9)).forEach(function (k) { step(PerformanceResourceTiming, k); });
+      ['unloadEventStart', 'unloadEventEnd'].concat(steps.slice(10)).forEach(function (k) { step(PerformanceNavigationTiming, k); });
+      getter(PerformanceResourceTiming.prototype, 'initiatorType', function () { return 'navigation'; });
+      getter(PerformanceResourceTiming.prototype, 'nextHopProtocol', function () { return ''; });
+      getter(PerformanceResourceTiming.prototype, 'responseStatus', function () { return timesOf(this).status; });
+      getter(PerformanceResourceTiming.prototype, 'transferSize', function () { return timesOf(this).transferSize; });
+      getter(PerformanceResourceTiming.prototype, 'decodedBodySize', function () { return timesOf(this).bodySize; });
+      getter(PerformanceResourceTiming.prototype, 'encodedBodySize', function () { return Math.min(timesOf(this).transferSize || timesOf(this).bodySize, timesOf(this).bodySize); });
+      getter(PerformanceNavigationTiming.prototype, 'type', function () { return timesOf(this).reload ? 'reload' : 'navigate'; });
+      getter(PerformanceNavigationTiming.prototype, 'redirectCount', function () { return 0; });
+      var visit = Object.create(PerformanceNavigationTiming.prototype);
+      Object.defineProperty(visit, '__name', { get: function () { return loadTimes().address; } });
+      Object.defineProperty(visit, '__entryType', { value: 'navigation' });
+      Object.defineProperty(visit, '__startTime', { value: 0 });
+      Object.defineProperty(visit, '__duration', { get: function () { return loadTimes().loadEventEnd || 0; } });
+      entries.push(visit);
+      [PerformanceResourceTiming, PerformanceNavigationTiming].forEach(function (C) { def(C.name, C); });
+    }
     var byStart = function (list) { return list.slice().sort(function (a, b) { return a.startTime - b.startTime; }); };
     var named = function (list, name, type) {
       return byStart(list).filter(function (e) { return e.name === String(name) && (type === undefined || type === null || e.entryType === type); });
     };
     var typed = function (list, type) { return byStart(list).filter(function (e) { return e.entryType === String(type); }); };
-    var record = function (entry) {
-      entries.push(entry);
+    var queue = function (entry) {
       observers.forEach(function (o) { if (o.types.indexOf(entry.entryType) >= 0) o.records.push(entry); });
       deliver();
       return entry;
     };
+    var record = function (entry) { entries.push(entry); return queue(entry); };
+    // The page can read its navigation entry from the start; observers get it once it is complete
+    var loaded = false;
+    __zepraNavigationLoaded = function () { loaded = true; if (visit) queue(visit); };
     // Observers are called in a task of their own (Performance Timeline §4.2)
     var deliver = function () {
       if (delivering || !observers.some(function (o) { return o.records.length; })) return;
@@ -234,7 +294,10 @@ const char* windowInterfacesScript() {
       if (typeof value === 'number') return value;
       var marks = named(entries, value, 'mark');
       if (marks.length) return marks[marks.length - 1].startTime;
-      if (perf.timing && value in perf.timing) return perf.timing[value] - perf.timing.navigationStart;
+      if (perf.timing && typeof perf.timing[value] === 'number') {
+        if (perf.timing[value]) return perf.timing[value] - perf.timing.navigationStart;
+        throw new DOMException("Failed to execute 'measure' on 'Performance': '" + value + "' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.", 'InvalidAccessError');
+      }
       throw new DOMException("Failed to execute 'measure' on 'Performance': The mark '" + value + "' does not exist.", 'SyntaxError');
     };
     var members = {
@@ -261,6 +324,15 @@ const char* windowInterfacesScript() {
       },
       clearMarks: function clearMarks(name) { entries = entries.filter(function (e) { return e.entryType !== 'mark' || (name !== undefined && e.name !== String(name)); }); },
       clearMeasures: function clearMeasures(name) { entries = entries.filter(function (e) { return e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)); }); },
+      clearResourceTimings: function clearResourceTimings() {},
+      setResourceTimingBufferSize: function setResourceTimingBufferSize(size) {
+        if (!arguments.length) throw new TypeError("Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.");
+      },
+      toJSON: function toJSON() {
+        var o = { timeOrigin: perf.timeOrigin };
+        ['timing', 'navigation'].forEach(function (k) { if (perf[k]) o[k] = perf[k].toJSON(); });
+        return o;
+      },
       getEntries: function getEntries() { return byStart(entries); },
       getEntriesByType: function getEntriesByType(type) { return typed(entries, type); },
       getEntriesByName: function getEntriesByName(name, type) { return named(entries, name, type); }
@@ -274,7 +346,7 @@ const char* windowInterfacesScript() {
     method(PerformanceObserverEntryList.prototype, 'getEntries', function getEntries() { return byStart(this.__records); });
     method(PerformanceObserverEntryList.prototype, 'getEntriesByType', function getEntriesByType(type) { return typed(this.__records, type); });
     method(PerformanceObserverEntryList.prototype, 'getEntriesByName', function getEntriesByName(name, type) { return named(this.__records, name, type); });
-    var observed = new WeakMap(), kinds = Object.freeze(['mark', 'measure']);
+    var observed = new WeakMap(), kinds = Object.freeze(loadTimes ? ['mark', 'measure', 'navigation'] : ['mark', 'measure']);
     var PerformanceObserver = class PerformanceObserver {
       constructor(callback) {
         if (typeof callback !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
@@ -287,7 +359,7 @@ const char* windowInterfacesScript() {
         if (options.entryTypes !== undefined) o.types = Array.from(options.entryTypes, String).filter(function (t) { return kinds.indexOf(t) >= 0; });
         else if (kinds.indexOf(String(options.type)) >= 0 && o.types.indexOf(String(options.type)) < 0) {
           o.types.push(String(options.type));
-          if (options.buffered) o.records = o.records.concat(typed(entries, options.type));
+          if (options.buffered) o.records = o.records.concat(typed(entries, options.type).filter(function (e) { return e !== visit || loaded; }));
         }
         if (!o.types.length) return;
         if (observers.indexOf(o) < 0) observers.push(o);
@@ -707,6 +779,55 @@ const char* windowInterfacesScript() {
       });
     }
   }
+})();
+)JS";
+}
+
+const char* interfaceMembersScript() {
+    return R"JS(
+(function () {
+  'use strict';
+  var def = __zepraDefineGlobal;
+  // The members of an object the page has one of, put on its interface's
+  // prototype (WebIDL §3.7): attributes as accessors, operations as they are.
+  // Runs last, when everything that adds members has.
+  var place = function (name, object) {
+    if (!object || typeof object !== 'object') return;
+    if (typeof window[name] !== 'function') {
+      var C = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+      Object.setPrototypeOf(object, C.prototype);
+      def(name, C);
+    }
+    var proto = window[name].prototype;
+    if (Object.getPrototypeOf(object) !== proto) return;
+    if (!Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
+    Object.getOwnPropertyNames(object).forEach(function (k) {
+      var own = Object.getOwnPropertyDescriptor(object, k);
+      if (!own.configurable || k.slice(0, 2) === '__') return;
+      if (typeof own.value === 'function') {
+        Object.defineProperty(proto, k, { value: own.value, writable: true, enumerable: true, configurable: true });
+      } else {
+        var read = own.get, write = own.set, value = own.value;
+        var checked = function (self) { if (self !== object) throw new TypeError('Illegal invocation'); };
+        var pair = {
+          get [k]() { checked(this); return read ? read.call(object) : value; },
+          set [k](v) { checked(this); write.call(object, v); }
+        };
+        var made = Object.getOwnPropertyDescriptor(pair, k);
+        Object.defineProperty(proto, k, { get: made.get, set: write && made.set, enumerable: true, configurable: true });
+      }
+      delete object[k];
+    });
+  };
+  place('Navigator', window.navigator);
+  place('Performance', window.performance);
+  place('Crypto', window.crypto);
+  ['Screen', 'XMLHttpRequest'].forEach(function (name) {
+    var C = window[name];
+    if (typeof C === 'function' && !Object.prototype.hasOwnProperty.call(C.prototype, Symbol.toStringTag)) {
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    }
+  });
 })();
 )JS";
 }

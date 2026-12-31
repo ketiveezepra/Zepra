@@ -771,7 +771,7 @@ void ScriptContext::updateOrigin() {
         sessionShared_ = false;
     }
     // (document.baseURI reads it)
-    if (vm_ && (hadFallback || !fallbackBase_.empty())) setGlobal("__baseUrl__", fallbackBase_);
+    if (vm_ && (hadFallback || !fallbackBase_.empty())) setGlobal("__zepraBaseUrl", fallbackBase_);
     if (sessionSource_ && !storageOrigin_.empty()) {
         if (std::shared_ptr<StorageArea> area = sessionSource_(storageOrigin_)) {
             sessionStorage_ = std::move(area);

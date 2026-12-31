@@ -593,15 +593,9 @@ void GlobalObject::initializeGlobalFunctions() {
     // Iterator, with the VM's %IteratorPrototype% that every built-in iterator inherits from
     Builtins::defineHidden(this, "Iterator", Value::object(Builtins::createIteratorConstructor(vmOf(context_))));
 
-    // Generator constructor and prototype
+    // %GeneratorPrototype% (no global name leads to it: ECMA-262 27.5)
     Object* generatorProto = Builtins::GeneratorBuiltin::createGeneratorPrototype();
     generatorProto->setPrototype(vmOf(context_).intrinsic(VM::Intrinsic::Iterator));
-    Object* generatorFunc = createNativeFunction("Generator", 
-        [](Context*, const std::vector<Value>&) -> Value {
-            throw std::runtime_error("Generator constructor is not intended to be called directly");
-        }, 0);
-    generatorFunc->set("prototype", Value::object(generatorProto));
-    set("Generator", Value::object(generatorFunc));
 
     // %GeneratorFunction.prototype%.prototype is %GeneratorPrototype%, whose
     // constructor is %GeneratorFunction.prototype% (ECMA-262 27.3.3.2,
