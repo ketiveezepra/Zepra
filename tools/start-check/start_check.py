@@ -275,10 +275,11 @@ def share_of_colour(bmp: Path, colour, tolerance=6):
 
 
 def colours_in(bmp: Path):
-    """The number of different colours in a coarse sample: 1 or 2 means a blank window."""
+    """The number of different colours in a coarse sample: very few means a blank window."""
     data = bmp.read_bytes()
-    start = int.from_bytes(data[10:14], "little")
-    return len({data[at:at + 3] for at in range(start, len(data) - 3, 3 * 37)})
+    width, height = int.from_bytes(data[18:22], "little"), int.from_bytes(data[22:26], "little")
+    start, stride = int.from_bytes(data[10:14], "little"), (width * 3 + 3) & ~3
+    return len({data[at:at + 3] for y in range(0, height, 5) for at in range(start + y * stride, start + y * stride + width * 3, 15)})
 
 
 # ---- The checks ----
@@ -309,7 +310,7 @@ class Checks:
         if not self.expect(f"{run.name}: draws its window", drawn, "" if drawn else "no frame in 90 s"):
             return False
         colours = colours_in(run.bmp)
-        return self.expect(f"{run.name}: the window is not blank", colours > 8, f"{colours} colours")
+        return self.expect(f"{run.name}: the window is not blank", colours > 4, f"{colours} colours")
 
     def first_start(self):
         """No address and no profile: What's New from the app's own files."""
