@@ -826,7 +826,7 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endforeach()
     # Web security rules in the real browser against local servers (also needs python3)
-    foreach(rule cookies redirect_host broker broker_pages broker_answers)
+    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents)
         add_test(NAME BrowserSecurity.${rule}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
@@ -937,12 +937,14 @@ endif()
 add_test(NAME FramePolicyTests COMMAND frame_policy_test)
 
 # The documents' tokens, and what a page may ask for and have through the
-# network and cookie broker
-add_executable(net_broker_tests net_broker_tests.cpp
+# network, document and cookie broker
+add_executable(net_broker_tests net_broker_tests.cpp document_broker_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/frame_registry.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/net_broker.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/broker/document_broker.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/response_filter.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/frame_policy.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
 target_include_directories(net_broker_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
 target_link_libraries(net_broker_tests networking GTest::gtest GTest::gtest_main)
@@ -950,6 +952,24 @@ if(NOT WIN32)
     target_link_libraries(net_broker_tests pthread)
 endif()
 add_test(NAME NetBrokerTests COMMAND net_broker_tests)
+
+# The connections of WebSocket and EventSource: whose they are, what they may
+# reach, and that they end with their document; also under a real page
+if(TARGET webcore)
+    add_executable(stream_broker_tests stream_broker_tests.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/frame_registry.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/net_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/response_filter.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/stream_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+    target_include_directories(stream_broker_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(stream_broker_tests webcore networking GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(stream_broker_tests pthread)
+    endif()
+    add_test(NAME StreamBrokerTests COMMAND stream_broker_tests)
+endif()
 
 # Another site's answers that were asked for without CORS: ORB, nosniff, CORP
 add_executable(response_filter_tests response_filter_tests.cpp

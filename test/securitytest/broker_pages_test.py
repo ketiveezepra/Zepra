@@ -13,18 +13,14 @@ test's certificate and host names count (left out where user namespaces are not
 allowed).
 """
 
-import contextlib
 import json
 import shutil
-import ssl
-import subprocess
 import sys
-import tempfile
 import threading
 import urllib.parse
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from harness import HELPERS, Checks, Display, Server, browse, html, png, wav
+from harness import HELPERS, Checks, Display, Server, browse, html, own_names, png, wav
 
 BROWSER = sys.argv[1]
 TEXT, SCRIPT = ("Content-Type", "text/plain"), ("Content-Type", "text/javascript")
@@ -264,31 +260,6 @@ def leaving(display, checks):
                  [r.method for r in server.seen("/beacon")], ["OPTIONS", "POST"])
     checks.equal("a click pixel follows its redirect, with the page's cookies, though it is gone", [r.cookies() for r in server.seen("/counted")], [["a"]])
 
-
-@contextlib.contextmanager
-def own_names():
-    """(the command to run the browser with, a TLS context) for a browser that trusts https://a.test and finds a.test, b.test
-    and c.test here; None where that cannot be"""
-    folder = tempfile.mkdtemp(prefix="zepra-tls-")
-    try:
-        made = shutil.which("openssl") and subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=a.test",
-             "-addext", "subjectAltName=DNS:a.test", "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-        with open(folder + "/hosts", "w") as hosts:
-            hosts.write("127.0.0.1 localhost a.test b.test c.test\n")
-        # Mounts that only the browser started here sees
-        roots = "/etc/ssl/certs/ca-certificates.crt"
-        inside = ["unshare", "--map-root-user", "--mount", "sh", "-c",
-                  f'mount --bind "$0/cert.pem" {roots} && mount --bind "$0/hosts" /etc/hosts && exec "$@"', folder]
-        if not made or subprocess.run(inside + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-            yield None
-            return
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(folder + "/cert.pem", folder + "/key.pem")
-        yield inside, tls
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
 
 
 def pictures(display, checks):

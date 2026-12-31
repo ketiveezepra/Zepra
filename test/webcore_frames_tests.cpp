@@ -1114,7 +1114,8 @@ TEST(FrameCookies, APageAroundOfAnotherSiteTakesTheSameSiteOnes) {
 
 TEST_F(Frames, AnEventStreamSaysWhoseItIs) {
     std::vector<FetchRequest> sent;
-    setEventStreamHandler(tree.script(cross), [&sent](const FetchRequest& request, EventStreamCallbacks) { sent.push_back(request); });
+    // (with a stream host the page does not say it: the browser knows)
+    tree.script(cross).setFetchHandler([&sent](const FetchRequest& request, FetchDone) { sent.push_back(request); });
     tree.eval(cross, "var stream = new EventSource('/events');");
     tree.pump();
     ASSERT_EQ(sent.size(), 1u);

@@ -5,10 +5,12 @@
  * @brief The tokens of the documents shown, and page requests by token.
  *
  * Included into zepra_browser.cpp. Whatever a page loads or asks for goes
- * through brokerFetch() with the token of its document, and its cookies
- * through cookieBroker(): who the document is, the broker looks up
+ * through brokerFetch() with the token of its document, its cookies through
+ * cookieBroker(), the connections of its WebSocket and EventSource objects
+ * through streamBroker() and the documents of its frames through
+ * brokerDocument(): who the document is, the broker looks up
  * (source/integration/broker). httpRequest() is the transport under it, and
- * the browser's own way to the network for documents and what the user starts.
+ * the browser's own way to the network for a tab's document and what the user starts.
  */
 
 #pragma once
@@ -39,9 +41,13 @@ struct PageTokens {
 static std::unordered_map<int, PageTokens> g_pageTokens;
 
 static bool showsErrorPage();   // page_frames.hpp
+std::string normalizeUrl(const std::string& input);
 static int parentOfFrame();      // 0: the page in place is a tab's
+/// What the document about to be parsed in place says about its frames
+static ZepraBrowser::FramePolicy::ContentPolicies nextDocumentPolicies();
 
 static void dropPrefetches(FrameToken token);
+static void logToTab(int tabId, const std::string& level, const std::string& message);   // page_dialogs.hpp
 
 /// The document is over: nothing is asked in its name any more
 static void forgetDocument(FrameToken token) {
@@ -71,6 +77,7 @@ static FrameToken registerDocument() {
             if (std::string folder = Broker::FrameRecord::folderOf(real); !folder.empty()) record.realFolders.push_back(std::move(folder));
         }
     }
+    record.framePolicies = nextDocumentPolicies();
     if (auto outer = g_pageTokens.find(parentOfFrame()); outer != g_pageTokens.end()) {
         // (the page around is in place as long as its frames are)
         if (const auto around = frameRegistry().lookup(outer->second.shown)) record.setAround(*around);
@@ -95,18 +102,14 @@ static void revokeDocuments(int pageId) {
     g_pageTokens.erase(it);
 }
 
-/// The token of the document in place
-static FrameToken pageToken() {
-    auto it = g_pageTokens.find(g_activeTabId);
+/// The token of the document a page shows
+static FrameToken tokenOfPage(int pageId) {
+    auto it = g_pageTokens.find(pageId);
     return it == g_pageTokens.end() ? FrameToken() : it->second.shown;
 }
 
-/// Whether what the page asks for over http is mixed content, by the pages around it too
-static bool pageIsInsideSecurePage(int pageId) {
-    auto it = g_pageTokens.find(pageId);
-    const auto record = it == g_pageTokens.end() ? std::nullopt : frameRegistry().lookup(it->second.shown);
-    return !record || record->insideSecurePage;   // (nobody knows: the strict answer)
-}
+/// The token of the document in place
+static FrameToken pageToken() { return tokenOfPage(g_activeTabId); }
 
 /// The document in place has another address now (pushState, a fragment)
 static void documentUrlChanged() { frameRegistry().setDocumentUrl(pageToken(), g_currentUrl); }
@@ -142,6 +145,7 @@ static Zepra::WebCore::ResourceKind kindOfDestination(const std::string& destina
     if (destination == "audio" || destination == "video") return K::Media;
     if (destination == "font") return K::Font;
     if (destination == "style") return K::Stylesheet;
+    if (destination == "iframe") return K::Document;
     if (destination == "script" || destination == "worker" || destination == "sharedworker") return K::Script;
     return K::Other;
 }
@@ -172,6 +176,8 @@ static Broker::TransportResponse brokerTransport(const Broker::TransportRequest&
     options.headersComplete = true;
     options.body = request.body;
     options.kind = kindOfDestination(request.destination);
+    options.frame = options.kind == Zepra::WebCore::ResourceKind::Document;
+    if (request.forUser) options.requester = Broker::Requester::BrowserPage;
     options.tabId = request.pageId;
     options.initiator = request.initiator;
     options.pageUrl = request.pageUrl;
@@ -184,18 +190,19 @@ static Broker::TransportResponse brokerTransport(const Broker::TransportRequest&
     if (options.kind == Zepra::WebCore::ResourceKind::Image && !ZepraBrowser::HttpCache::hasHeader(options.headers, "Accept"))
         options.headers.emplace_back("Accept", Zepra::Networking::kImageAccept);
 
-    HttpResponse http = httpRequest(request.url, options);
+    // (a folder that a frame shows is its index.html)
+    HttpResponse http = httpRequest(local && options.frame ? normalizeUrl(request.url) : request.url, options);
     t_exchangeRecorded = true;
     response.status = http.statusCode;
     response.statusText = std::move(http.statusText);
     response.headers = std::move(http.headers);
-    if (local) {   // what the file itself is called, not a link to it
+    if (local && !options.frame) {   // what the file itself is called, not a link to it
         if (const std::string type = localFileType(http.realFile.empty() ? request.url : http.realFile); !type.empty())
             response.headers.emplace_back("Content-Type", type);
-    } else if (response.headers.empty() && !http.contentType.empty())   // a data: URL
+    } else if (response.headers.empty() && !http.contentType.empty())   // a data: URL, a frame's file
         response.headers.emplace_back("Content-Type", http.contentType);
     response.body = std::move(http.data);
-    response.url = local ? std::move(http.realFile) : std::move(http.finalUrl);
+    response.url = local && !options.frame ? std::move(http.realFile) : std::move(http.finalUrl);
     response.error = std::move(http.error);
     return response;
 }
@@ -205,25 +212,79 @@ static const Broker::NetBroker& netBroker() {
     return *broker;
 }
 
-/// A page's request, start to finish. One that the broker refused before
-/// anything was sent shows in the Network panel too, as `pageId`'s. `reason`:
-/// why it was refused, for the browser's console and not for the page.
+/// The documents of frames. A refusal shows in the frame, and `reason` in the console.
+static Broker::DocumentBroker& documentBroker() {
+    static auto* broker = new Broker::DocumentBroker(frameRegistry(), &brokerTransport);
+    return *broker;
+}
+
+/// A request that the broker refused before anything was sent shows in the
+/// Network panel too, as `pageId`'s
+static void recordRefused(int pageId, const std::string& method, const std::string& url,
+                          Zepra::WebCore::ResourceKind kind, const std::string& error) {
+    Zepra::WebCore::ResourceRequestInfo info;
+    info.tabId = pageId;
+    info.method = method;
+    info.url = url;
+    info.kind = kind;
+    const uint64_t recordId = g_tabNetworkRecorder.willSendRequest(info);
+    Zepra::WebCore::ResourceResponseInfo done;
+    done.error = error;
+    g_tabNetworkRecorder.didFinishRequest(recordId, done);
+}
+
+/// A page's request, start to finish. `reason`: why it was refused, for the
+/// browser's console and not for the page.
 static Broker::PageResponse brokerFetch(FrameToken token, const Broker::PageRequest& request, int pageId,
                                         std::string* reason = nullptr) {
     t_exchangeRecorded = false;
     Broker::PageResponse response = netBroker().fetch(token, request, reason);
-    if (!response.error.empty() && !t_exchangeRecorded && frameRegistry().lookup(token)) {
-        Zepra::WebCore::ResourceRequestInfo info;
-        info.tabId = pageId;
-        info.method = request.method;
-        info.url = request.url;
-        info.kind = kindOfDestination(request.destination);
-        const uint64_t recordId = g_tabNetworkRecorder.willSendRequest(info);
-        Zepra::WebCore::ResourceResponseInfo done;
-        done.error = response.error;
-        g_tabNetworkRecorder.didFinishRequest(recordId, done);
-    }
+    if (!response.error.empty() && !t_exchangeRecorded && frameRegistry().lookup(token))
+        recordRefused(pageId, request.method, request.url, kindOfDestination(request.destination), response.error);
     return response;
+}
+
+/// The document of the frame `frameId`, start to finish, or as long as it is `wanted`
+static Broker::DocumentAnswer brokerDocument(const std::optional<Broker::FrameRecord>& asker, FrameToken around,
+                                             int frameId, const Broker::DocumentRequest& request,
+                                             const std::function<bool()>& wanted) {
+    t_exchangeRecorded = false;
+    Broker::DocumentAnswer answer = documentBroker().fetch(asker, around, frameId, request, wanted);
+    if (!answer.error.empty() && !t_exchangeRecorded && frameRegistry().lookup(around))
+        recordRefused(frameId, request.method, request.url, Zepra::WebCore::ResourceKind::Document, answer.error);
+    return answer;
+}
+
+/// The connections of WebSocket and EventSource. forgetDocument() ends those of its document.
+static Broker::StreamBroker& streamBroker() {
+    static auto* broker = [] {
+        Broker::StreamWiring wiring;
+        wiring.blocked = [](const std::string& pageUrl, const std::string& url) {
+            const auto rules = packRules();
+            const std::string* pack = rules->blocks(pageUrl, url);
+            return pack ? "Blocked by the pack \"" + *pack + "\": " + url : std::string();
+        };
+        wiring.report = [](const Broker::FrameRecord& record, const std::string& text) {
+            logToTab(record.tabId, "error", text);
+        };
+        // The Network panel shows the opening, not what follows on the connection
+        wiring.record = [](const Broker::FrameRecord& record, const std::string& url, bool socket) {
+            Zepra::WebCore::ResourceRequestInfo info;
+            info.tabId = record.pageId;
+            info.url = url;
+            info.kind = socket ? Zepra::WebCore::ResourceKind::Other : Zepra::WebCore::ResourceKind::Fetch;
+            return [id = g_tabNetworkRecorder.willSendRequest(info)](const Broker::StreamOutcome& outcome) {
+                Zepra::WebCore::ResourceResponseInfo done;
+                done.status = outcome.status;
+                done.statusText = outcome.statusText;
+                done.mimeType = outcome.mimeType;
+                done.error = outcome.error;
+                g_tabNetworkRecorder.didFinishRequest(id, done);
+            };
+        };
+        return new Broker::StreamBroker(frameRegistry(), cookieBroker(), netBroker(), std::move(wiring));
+    }();
+    return *broker;
 }
 
 /// What an element or style sheet of a page loads: with cookies, and from

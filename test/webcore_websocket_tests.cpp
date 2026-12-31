@@ -7,7 +7,8 @@
  * masking, fragments, ping/pong, the closing handshake), then the script
  * interface in a page and in a worker against the same kind of server.
  * Nothing leaves this machine: connections to other hosts are refused by
- * the page's policy before any network is used.
+ * the test's WebSocketHost before any network is used. The browser's own is
+ * tested in stream_broker_tests.cpp.
  */
 
 #include <gtest/gtest.h>
@@ -19,343 +20,31 @@
 #include "scripting/websocket_bindings.hpp"
 #include "scripting/websocket_connection.hpp"
 
+#include "loopback_server.hpp"
+#include "tls_loopback.hpp"
+
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
-
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include <windows.h>
-#else
-#  include <arpa/inet.h>
-#  include <netinet/in.h>
-#  include <poll.h>
-#  include <sys/socket.h>
-#  include <sys/time.h>
-#  include <unistd.h>
-#endif
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
 int g_width = 1280;
 int g_height = 800;
 
 using namespace Zepra::WebCore;
+using namespace LoopbackServer;
 
 namespace {
-
-constexpr int kOpContinuation = 0x0, kOpText = 0x1, kOpBinary = 0x2, kOpClose = 0x8, kOpPing = 0x9, kOpPong = 0xA;
-
-/// How long a test waits for something that should happen at once
-constexpr int kPatienceMs = 10000;
-
-// ---- The platform's sockets, for the server below. A socket is an int on
-// both: Windows hands out small handle values, and INVALID_SOCKET becomes -1.
-
-#ifdef _WIN32
-
-/// Winsock needs starting before the first socket of the process
-struct SocketsStarted {
-    SocketsStarted() {
-        WSADATA data;
-        (void)WSAStartup(MAKEWORD(2, 2), &data);
-    }
-};
-const SocketsStarted socketsStarted;
-
-SOCKET handleOf(int fd) { return static_cast<SOCKET>(fd); }
-
-int newListener() { return static_cast<int>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)); }
-/// Not on Windows, where SO_REUSEADDR lets two programs listen on one port
-void allowAddressReuse(int) {}
-int acceptConnection(int listener) { return static_cast<int>(::accept(handleOf(listener), nullptr, nullptr)); }
-
-long long socketRecv(int fd, void* out, size_t count) {
-    return ::recv(handleOf(fd), static_cast<char*>(out), static_cast<int>(count), 0);
-}
-long long socketSend(int fd, const char* data, size_t count) {
-    return ::send(handleOf(fd), data, static_cast<int>(count < (size_t(1) << 30) ? count : (size_t(1) << 30)), 0);
-}
-
-/// Ends the connection for both sides, and a read that waits on it in another thread
-void shutdownSocket(int fd) {
-    ::shutdown(handleOf(fd), SD_BOTH);
-    CancelIoEx(reinterpret_cast<HANDLE>(handleOf(fd)), nullptr);
-}
-void closeSocket(int fd) { ::closesocket(handleOf(fd)); }
-
-void setReceiveTimeout(int fd, int ms) {
-    DWORD timeout = static_cast<DWORD>(ms);
-    setsockopt(handleOf(fd), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-}
-
-/// 1 when `fd` can be read (a listener: has a connection), 0 when not yet, -1 when it broke
-int waitReadable(int fd, int ms) {
-    WSAPOLLFD waiting{};
-    waiting.fd = handleOf(fd);
-    waiting.events = POLLIN;
-    const int ready = ::WSAPoll(&waiting, 1, ms);
-    if (ready > 0) return (waiting.revents & POLLIN) ? 1 : -1;
-    return 0;
-}
-
-#else
-
-int newListener() { return ::socket(AF_INET, SOCK_STREAM, 0); }
-void allowAddressReuse(int fd) {
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-}
-int acceptConnection(int listener) { return ::accept(listener, nullptr, nullptr); }
-
-long long socketRecv(int fd, void* out, size_t count) { return ::recv(fd, out, count, 0); }
-long long socketSend(int fd, const char* data, size_t count) { return ::send(fd, data, count, MSG_NOSIGNAL); }
-
-void shutdownSocket(int fd) { ::shutdown(fd, SHUT_RDWR); }
-void closeSocket(int fd) { ::close(fd); }
-
-void setReceiveTimeout(int fd, int ms) {
-    struct timeval patience;
-    patience.tv_sec = ms / 1000;
-    patience.tv_usec = (ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
-}
-
-/// 1 when `fd` can be read (a listener: has a connection), 0 when not yet, -1 when it broke
-int waitReadable(int fd, int ms) {
-    struct pollfd waiting = {fd, POLLIN, 0};
-    const int ready = ::poll(&waiting, 1, ms);
-    if (ready > 0) return (waiting.revents & POLLIN) ? 1 : -1;
-    return 0;
-}
-
-#endif
-
-struct Frame {
-    bool ok = false;        ///< false: the connection ended or broke
-    bool fin = false;
-    bool masked = false;
-    int opcode = 0;
-    std::string payload;    ///< unmasked
-};
-
-/// A Close frame's payload as "code reason"; "empty" without a code
-std::string describeClose(const std::string& payload) {
-    if (payload.size() < 2) return "empty";
-    const int code = (static_cast<unsigned char>(payload[0]) << 8) | static_cast<unsigned char>(payload[1]);
-    return std::to_string(code) + " " + payload.substr(2);
-}
-
-/// The server's end of one connection
-class Peer {
-public:
-    explicit Peer(int fd) : fd_(fd) {}
-
-    std::string head;   ///< the request's line and headers
-
-    /// Reads the request up to its blank line
-    bool readHead() {
-        char c = 0;
-        while (head.size() < 16384) {
-            if (socketRecv(fd_, &c, 1) != 1) return false;
-            head.push_back(c);
-            if (head.size() >= 4 && head.compare(head.size() - 4, 4, "\r\n\r\n") == 0) return true;
-        }
-        return false;
-    }
-
-    /// The value of the request's header `name` (as written here); empty when absent
-    std::string header(const std::string& name) const {
-        const std::string start = "\r\n" + name + ": ";
-        const size_t at = head.find(start);
-        if (at == std::string::npos) return std::string();
-        const size_t from = at + start.size();
-        return head.substr(from, head.find("\r\n", from) - from);
-    }
-
-    void sendRaw(const std::string& bytes) {
-        size_t sent = 0;
-        while (sent < bytes.size()) {
-            const long long n = socketSend(fd_, bytes.data() + sent, bytes.size() - sent);
-            if (n <= 0) return;
-            sent += static_cast<size_t>(n);
-        }
-    }
-
-    /// Answers the opening handshake; `extraHeaders` are whole lines, each ending in CRLF
-    void accept(const std::string& extraHeaders = std::string()) {
-        sendRaw("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: " + WebSocketConnection::acceptFor(header("Sec-WebSocket-Key")) + "\r\n" +
-                extraHeaders + "\r\n");
-    }
-
-    /// A frame from the server: not masked
-    void sendFrame(int opcode, const std::string& payload, bool fin = true) {
-        std::string frame;
-        frame.push_back(static_cast<char>((fin ? 0x80 : 0) | opcode));
-        const uint64_t length = payload.size();
-        if (length < 126) {
-            frame.push_back(static_cast<char>(length));
-        } else if (length <= 0xFFFF) {
-            frame.push_back(126);
-            frame.push_back(static_cast<char>(length >> 8));
-            frame.push_back(static_cast<char>(length & 0xFF));
-        } else {
-            frame.push_back(127);
-            for (int shift = 56; shift >= 0; shift -= 8) frame.push_back(static_cast<char>((length >> shift) & 0xFF));
-        }
-        sendRaw(frame + payload);
-    }
-
-    void sendClose(int code, const std::string& reason) {
-        std::string payload;
-        payload.push_back(static_cast<char>(code >> 8));
-        payload.push_back(static_cast<char>(code & 0xFF));
-        sendFrame(kOpClose, payload + reason);
-    }
-
-    Frame readFrame() {
-        Frame frame;
-        unsigned char start[2];
-        if (!readExactly(start, 2)) return frame;
-        frame.fin = (start[0] & 0x80) != 0;
-        frame.opcode = start[0] & 0x0F;
-        frame.masked = (start[1] & 0x80) != 0;
-        uint64_t length = start[1] & 0x7F;
-        if (length == 126) {
-            unsigned char more[2];
-            if (!readExactly(more, 2)) return frame;
-            length = (uint64_t(more[0]) << 8) | more[1];
-        } else if (length == 127) {
-            unsigned char more[8];
-            if (!readExactly(more, 8)) return frame;
-            length = 0;
-            for (unsigned char byte : more) length = (length << 8) | byte;
-        }
-        unsigned char mask[4] = {0, 0, 0, 0};
-        if (frame.masked && !readExactly(mask, 4)) return frame;
-        if (length > (uint64_t(1) << 24)) return frame;
-        frame.payload.resize(static_cast<size_t>(length));
-        if (length > 0 && !readExactly(reinterpret_cast<unsigned char*>(&frame.payload[0]), frame.payload.size())) {
-            return frame;
-        }
-        for (size_t i = 0; i < frame.payload.size(); ++i) {
-            frame.payload[i] = static_cast<char>(static_cast<unsigned char>(frame.payload[i]) ^ mask[i & 3]);
-        }
-        frame.ok = true;
-        return frame;
-    }
-
-private:
-    bool readExactly(unsigned char* out, size_t count) {
-        size_t got = 0;
-        while (got < count) {
-            const long long n = socketRecv(fd_, out + got, count - got);
-            if (n <= 0) return false;
-            got += static_cast<size_t>(n);
-        }
-        return true;
-    }
-
-    int fd_;
-};
-
-/// A server on the loopback interface that takes one connection, reads the
-/// opening handshake's request and leaves the rest to `handler`, on a thread
-/// of its own. What the handler notes is read after join().
-class Server {
-public:
-    explicit Server(std::function<void(Peer&)> handler) : handler_(std::move(handler)) {
-        listener_ = newListener();
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = 0;
-        allowAddressReuse(listener_);
-        if (::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
-            ::listen(listener_, 4) == 0) {
-            socklen_t length = sizeof(address);
-            getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length);
-            port_ = ntohs(address.sin_port);
-        }
-        thread_ = std::thread([this] { serve(); });
-    }
-
-    ~Server() {
-        // A test that gave up must not wait for a connection or for the handler's reads
-        stopping_.store(true);
-        const int connection = connection_.load();
-        if (connection >= 0) shutdownSocket(connection);
-        shutdownSocket(listener_);
-        join();
-        closeSocket(listener_);
-    }
-
-    int port() const { return port_; }
-    std::string url(const std::string& path = "/") const {
-        return "ws://127.0.0.1:" + std::to_string(port_) + path;
-    }
-    /// Waits until the handler has returned and the connection is closed
-    void join() {
-        if (thread_.joinable()) thread_.join();
-    }
-
-private:
-    void serve() {
-        // In short waits: a client that never connected must not hold the test up
-        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPatienceMs);
-        for (;;) {
-            if (stopping_.load() || std::chrono::steady_clock::now() >= end) return;
-            const int ready = waitReadable(listener_, 20);
-            if (ready > 0) break;
-            if (ready < 0) return;   // the listener was shut down
-        }
-        const int fd = acceptConnection(listener_);
-        if (fd < 0) return;
-        setReceiveTimeout(fd, kPatienceMs);
-        connection_.store(fd);
-        Peer peer(fd);
-        if (peer.readHead()) handler_(peer);
-        connection_.store(-1);
-        shutdownSocket(fd);
-        closeSocket(fd);
-    }
-
-    std::function<void(Peer&)> handler_;
-    int listener_ = -1;
-    int port_ = 0;
-    std::atomic<int> connection_{-1};
-    std::atomic<bool> stopping_{false};
-    std::thread thread_;
-};
-
-/// Accepts, then sends every message back and answers a Close with its own payload
-void echo(Peer& peer) {
-    peer.accept();
-    for (;;) {
-        Frame frame = peer.readFrame();
-        if (!frame.ok) return;
-        if (frame.opcode == kOpClose) {
-            peer.sendFrame(kOpClose, frame.payload);
-            return;
-        }
-        if (frame.opcode == kOpText || frame.opcode == kOpBinary) peer.sendFrame(frame.opcode, frame.payload);
-    }
-}
 
 /// A connection without script: its events as they come
 struct Client {
@@ -403,15 +92,17 @@ WebSocketRequest requestFor(const Server& server, const std::string& path = "/")
 }
 
 struct Page {
-    std::unique_ptr<DOMDocument> doc;
-    std::unique_ptr<ScriptContext> script;
+    // (what the hosts below use comes first: the page gives its connections up when it goes)
     std::vector<std::string> console;
     std::vector<std::string> cookiesStored;
     std::map<std::string, std::string> files;   // path -> worker script body (missing: 404)
+    uint64_t lastConnection = 0;
+    std::map<uint64_t, std::shared_ptr<WebSocketConnection>> connections;
+    std::map<uint64_t, size_t> given;           // bytes sent that the page still counts
+    std::unique_ptr<DOMDocument> doc;
+    std::unique_ptr<ScriptContext> script;
 
-    /// `testPolicy`: only this machine may be connected to, and cookies come
-    /// from and go to the test, not to the browser's jar
-    explicit Page(const std::string& url = "https://example.test/app/index.html", bool testPolicy = true) {
+    explicit Page(const std::string& url = "https://example.test/app/index.html") {
         HTMLParser parser;
         doc = parser.parse("<html><head></head><body></body></html>");
         script = std::make_unique<ScriptContext>();
@@ -431,18 +122,7 @@ struct Page {
             else result.error = "HTTP 404";
             done(std::move(result));
         });
-        if (testPolicy) {
-            WebSocketPolicy policy;
-            policy.mayConnect = [](const std::string&, const std::string& target) {
-                return PageUrl::parse(target).hostname == "127.0.0.1";
-            };
-            policy.cookiesFor = [](const std::string&, const std::string&) { return std::string("sid=abc"); };
-            policy.storeCookies = [this](const std::string&, const std::string&, const std::vector<std::string>& values) {
-                cookiesStored.insert(cookiesStored.end(), values.begin(), values.end());
-            };
-            policy.userAgent = "ZepraTest/1.0";
-            setWebSocketPolicy(*script, std::move(policy));
-        }
+        setWebSocketHost(*script, host(PageUrl::parse(url).origin()));
         eval("var log = [];"
              "function describe(d) {"
              "  if (typeof d === 'string') return d;"
@@ -463,6 +143,61 @@ struct Page {
              "}"
              "function take() { var out = log.join('|'); log = []; return out; }"
              "function err(f) { try { f(); return 'none'; } catch (e) { return e.name; } }");
+    }
+
+    /// Connects to this machine only, with cookies that come from and go to the test
+    WebSocketHost host(const std::string& origin) {
+        WebSocketHost out;
+        out.open = [this, origin](const std::string& target, const std::vector<std::string>& protocols,
+                                  std::function<void()> news) -> uint64_t {
+            if (PageUrl::parse(target).hostname != "127.0.0.1") return 0;
+            WebSocketRequest request;
+            request.url = target;
+            request.protocols = protocols;
+            request.origin = origin;
+            request.cookies = "sid=abc";
+            request.userAgent = "ZepraTest/1.0";
+            const uint64_t id = ++lastConnection;
+            connections[id] = WebSocketConnection::start(std::move(request), std::move(news));
+            return id;
+        };
+        out.take = [this](uint64_t id) {
+            std::vector<SocketNews> news;
+            WebSocketConnection& connection = *connections.at(id);
+            for (WebSocketEvent& event : connection.takeEvents()) {
+                using In = WebSocketEvent::Kind;
+                using Out = SocketNews::Kind;
+                SocketNews item;
+                item.kind = event.kind == In::Open ? Out::Open : event.kind == In::Text ? Out::Text
+                          : event.kind == In::Binary ? Out::Binary : event.kind == In::Closing ? Out::Closing : Out::Closed;
+                cookiesStored.insert(cookiesStored.end(), event.setCookies.begin(), event.setCookies.end());
+                if (event.failed) console.push_back("error: failed: " + event.error);
+                item.data = std::move(event.data);
+                item.protocol = std::move(event.protocol);
+                item.code = event.code;
+                item.wasClean = event.wasClean;
+                item.failed = event.failed;
+                news.push_back(std::move(item));
+            }
+            const size_t unsent = connection.bufferedAmount();
+            if (unsent < given[id]) {
+                SocketNews written;
+                written.kind = SocketNews::Kind::Written;
+                written.bytes = given[id] - unsent;
+                given[id] = unsent;
+                news.insert(news.begin(), std::move(written));
+            }
+            return news;
+        };
+        out.send = [this](uint64_t id, std::string bytes, bool binary) {
+            given[id] += bytes.size();
+            connections.at(id)->send(std::move(bytes), binary);
+        };
+        out.close = [this](uint64_t id, int code, const std::string& reason, bool unopened) {
+            connections.at(id)->close(code, reason, unopened);
+        };
+        out.giveUp = [this](uint64_t id) { connections.at(id)->abandon(); };
+        return out;
     }
 
     std::string eval(const std::string& code) {
@@ -819,6 +554,157 @@ TEST(WebSocketConnectionTest, ACloseOfAnOwnerThatHasNotSeenItOpenFailsTheOpenCon
     EXPECT_FALSE(sawFrame);   // no closing handshake: the connection was dropped
 }
 
+TEST(WebSocketConnectionTest, TheServerWaitsWhileNothingIsTaken) {
+    // More than what may wait unread, in messages that each say their number
+    constexpr size_t kMessage = 1024 * 1024;
+    constexpr int kMessages = 96;
+    std::atomic<int> sent{0};
+    Server server([&](Peer& peer) {
+        peer.accept();
+        for (int i = 0; i < kMessages; ++i) {
+            peer.sendFrame(kOpBinary, std::string(kMessage, static_cast<char>(i)));
+            sent.store(i + 1);
+        }
+        peer.sendClose(1000, "all");
+        peer.readFrame();
+    });
+    Client client(requestFor(server));
+    // It stops: after what may wait and what the system's own buffers take
+    int before = -1;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPatienceMs);
+    while ((sent.load() == 0 || sent.load() != before) && std::chrono::steady_clock::now() < end) {
+        before = sent.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    EXPECT_GE(sent.load(), 16);
+    EXPECT_LT(sent.load(), kMessages);
+    ASSERT_TRUE(client.waitClosed());
+    ASSERT_EQ(client.events.size(), static_cast<size_t>(kMessages) + 3);   // open, closing and closed
+    bool inOrder = true;
+    for (int i = 0; i < kMessages; ++i) {
+        const std::string& data = client.events[static_cast<size_t>(i) + 1].data;
+        inOrder = inOrder && data.size() == kMessage && data.front() == static_cast<char>(i) && data.back() == data.front();
+    }
+    EXPECT_TRUE(inOrder);
+    EXPECT_TRUE(client.events.back().wasClean);
+}
+
+namespace {
+
+/// Whether the connection's thread is done with it soon after its owner let it go
+bool threadLetsGo(Client& client, int withinMs = 2000) {
+    const std::weak_ptr<WebSocketConnection> left = client.connection;
+    client.connection->abandon();
+    client.connection.reset();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(withinMs);
+    while (!left.expired() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return left.expired();
+}
+
+} // namespace
+
+TEST(WebSocketConnectionTest, ATlsHandshakeThatNeverEndsHoldsNobody) {
+    Server server(neverEndingTls, 2, false);
+    WebSocketRequest request = requestFor(server);
+    request.url.replace(0, 2, "wss");
+    {
+        Client client(request);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_TRUE(threadLetsGo(client));
+    }
+    // Nor for longer than any opening handshake may take
+    request.connectTimeoutMs = 300;
+    Client client(request);
+    ASSERT_TRUE(client.waitFor([&] { return !client.events.empty(); }, 3000));
+    EXPECT_EQ(client.events[0].kind, WebSocketEvent::Kind::Closed);
+    EXPECT_TRUE(client.events[0].failed);
+}
+
+TEST(WebSocketConnectionTest, TlsRecordsWithoutDataHoldNobody) {
+    (void)TestCertificate::get();
+    for (const bool reads : {true, false}) {
+        SCOPED_TRACE(reads);
+        Server server([reads](Peer& peer) {
+            TlsPeer tls(peer);
+            if (!tls.readHead()) return;
+            tls.send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: " + WebSocketConnection::acceptFor(peer.header("Sec-WebSocket-Key")) + "\r\n\r\n");
+            tls.sendKeyUpdates(reads);
+        }, 1, false);
+        WebSocketRequest request = requestFor(server);
+        request.url = "wss://localhost:" + std::to_string(server.port()) + "/";
+        Client client(request);
+        ASSERT_TRUE(client.waitForCount(1));
+        ASSERT_EQ(client.events[0].kind, WebSocketEvent::Kind::Open);
+#ifndef _WIN32   // (whose clock() is no processor time)
+        if (!reads) {
+            // Once nothing more fits between the two, both sleep
+            double busy = 1;
+            for (int second = 0; second < 8 && busy > 0.2; ++second) {
+                const std::clock_t before = std::clock();
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                busy = double(std::clock() - before) / CLOCKS_PER_SEC;
+            }
+            EXPECT_LE(busy, 0.2);
+        }
+#endif
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_TRUE(threadLetsGo(client));
+    }
+}
+
+TEST(WebSocketConnectionTest, WhatAnAbandonedConnectionHadToSendIsDropped) {
+    std::atomic<bool> over{false};
+    Server server([&over](Peer& peer) {
+        peer.accept();
+        while (!over.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));   // (it reads nothing)
+    });
+    Client client(requestFor(server));
+    for (int i = 0; i < 40; ++i) client.connection->send(std::string(1024 * 1024, 'x'), true);
+    ASSERT_TRUE(client.waitForCount(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_GT(client.connection->bufferedAmount(), 0u);
+    EXPECT_TRUE(threadLetsGo(client));
+    over.store(true);
+}
+
+TEST(WebSocketConnectionTest, WhatIsSentWhileAMessageIsWrittenFollowsIt) {
+    std::atomic<bool> read{false};
+    std::vector<size_t> sizes;
+    Server server([&](Peer& peer) {
+        peer.accept();
+        while (!read.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (int i = 0; i < 2; ++i) sizes.push_back(peer.readFrame().payload.size());
+    });
+    Client client(requestFor(server));
+    client.connection->send(std::string(16 * 1024 * 1024, 'x'), true);
+    ASSERT_TRUE(client.waitForCount(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // (the thread waits for the server now)
+    client.connection->send("next", false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    read.store(true);
+    server.join();
+    EXPECT_EQ(sizes, (std::vector<size_t>{16 * 1024 * 1024, 4}));
+}
+
+TEST(WebSocketConnectionTest, AFailureOnItsThreadEndsOnlyTheConnection) {
+    Server server(echo);
+    auto fails = std::make_shared<std::atomic<bool>>(true);
+    const auto connection = WebSocketConnection::start(requestFor(server), [fails] {
+        if (fails->exchange(false)) throw std::bad_alloc();
+    });
+    std::vector<WebSocketEvent> events;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPatienceMs);
+    while (events.size() < 2 && std::chrono::steady_clock::now() < end) {
+        for (WebSocketEvent& event : connection->takeEvents()) events.push_back(std::move(event));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0].kind, WebSocketEvent::Kind::Open);
+    EXPECT_EQ(events[1].kind, WebSocketEvent::Kind::Closed);
+    EXPECT_TRUE(events[1].failed);
+}
+
 TEST(WebSocketConnectionTest, AUrlThatIsNotAWebSocketUrlFails) {
     for (const char* url : {"http://127.0.0.1/", "ws://", "not a url"}) {
         WebSocketRequest request;
@@ -896,21 +782,12 @@ TEST(WebSocketScript, ARefusedConnectionFailsAfterTheConstructorReturned) {
     EXPECT_TRUE(page.consoleHas("WebSocket connection to 'wss://example.test/chat' failed"));
 }
 
-TEST(WebSocketScript, ASecurePageMayNotOpenAnInsecureConnection) {
-    // The default rule, without the test's policy: ws: from an https: page
-    // is refused unless it leads to this machine
-    Page page("https://example.test/app/index.html", false);
-    page.eval("var ws = watch(new WebSocket('ws://example.test/chat'));");
+TEST(WebSocketScript, WithoutAHostEveryConnectionFails) {
+    Page page;
+    setWebSocketHost(*page.script, WebSocketHost{});
+    page.eval("var ws = watch(new WebSocket('ws://127.0.0.1:9/chat'));");
     ASSERT_TRUE(page.pumpUntil("log.length >= 2"));
     EXPECT_EQ(page.eval("take()"), "error 3|close 1006 [] false");
-
-    Server server(echo);
-    page.eval("var local = watch(new WebSocket('" + server.url() + "'));");
-    ASSERT_TRUE(page.pumpUntil("log.length >= 1"));
-    EXPECT_EQ(page.eval("take()"), "open 1 true");
-    page.eval("local.close()");
-    ASSERT_TRUE(page.pumpUntil("log.length >= 1"));
-    EXPECT_EQ(page.eval("take()"), "close 1005 [] true");
 }
 
 TEST(WebSocketScript, OpensExchangesMessagesAndCloses) {

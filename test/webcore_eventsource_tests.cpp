@@ -5,9 +5,9 @@
  * (scripting/eventsource_parser.cpp, scripting/eventsource_bindings.cpp):
  * the text/event-stream parser on its own, then EventSource over a stream
  * the test feeds, navigator.sendBeacon over a recording fetch handler, and
- * the network side (scripting/eventsource_stream.cpp): the HTTP response
- * decoder byte by byte, the CORS check, and a stream from a server on the
- * loopback interface.
+ * the wire (scripting/eventsource_stream.cpp): the HTTP response decoder byte
+ * by byte, and a stream from a server on the loopback interface. The rules for
+ * a page's stream are the browser's: stream_broker_tests.cpp.
  */
 
 #include <gtest/gtest.h>
@@ -17,43 +17,29 @@
 #include "scripting/eventsource_bindings.hpp"
 #include "scripting/eventsource_parser.hpp"
 #include "scripting/eventsource_stream.hpp"
+#include "scripting/page_url.hpp"
 #include "scripting/script_context.hpp"
+
+#include "loopback_server.hpp"
+#include "tls_loopback.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
-
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-// Should a header above have brought in windows.h without NOMINMAX
-#  undef min
-#  undef max
-#else
-#  include <arpa/inet.h>
-#  include <netinet/in.h>
-#  include <sys/socket.h>
-#  include <unistd.h>
-#endif
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
 int g_width = 1280;
 int g_height = 800;
 
 using namespace Zepra::WebCore;
+using namespace LoopbackServer;
 
 namespace {
 
@@ -314,28 +300,40 @@ TEST(EventStreamParser, DecodesUtf8) {
 
 namespace {
 
-/// One request the page's EventSource made, and the way to answer it
+/// One stream the page's EventSource asked for, and the way to answer it
 struct Stream {
-    FetchRequest request;
-    EventStreamCallbacks callbacks;
+    struct Shared {
+        std::mutex mutex;
+        std::vector<StreamNews> waiting;
+        bool givenUp = false;
+    };
+    StreamRequest request;
+    std::function<void()> news;
+    std::shared_ptr<Shared> shared = std::make_shared<Shared>();
 
-    void open(int status = 200, const std::string& contentType = "text/event-stream",
-              const std::string& finalUrl = std::string()) const {
-        FetchResponse head;
-        head.status = status;
-        head.statusText = status == 200 ? "OK" : "";
-        head.url = finalUrl.empty() ? request.url : finalUrl;
-        if (!contentType.empty()) head.headers = {{"Content-Type", contentType}};
-        callbacks.opened(std::move(head));
+    void open(const std::string& finalUrl = std::string()) const {
+        push(StreamNews::Kind::Open, PageUrl::parse(finalUrl.empty() ? request.url : finalUrl).origin());
     }
-    void networkError() const {
-        FetchResponse head;
-        head.error = "Connection refused";
-        callbacks.opened(std::move(head));
+    void networkError() const { push(StreamNews::Kind::Ended); }
+    void refuse() const { push(StreamNews::Kind::Refused); }
+    void send(const std::string& bytes) const { push(StreamNews::Kind::Data, bytes); }
+    void end() const { push(StreamNews::Kind::Ended); }
+    bool aborted() const {
+        std::lock_guard<std::mutex> lock(shared->mutex);
+        return shared->givenUp;
     }
-    void send(const std::string& bytes) const { callbacks.data(bytes); }
-    void end() const { callbacks.closed(std::string()); }
-    bool aborted() const { return request.aborted && request.aborted->load(); }
+
+private:
+    void push(StreamNews::Kind kind, const std::string& text = std::string()) const {
+        StreamNews item;
+        item.kind = kind;
+        (kind == StreamNews::Kind::Open ? item.origin : item.bytes) = text;
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            shared->waiting.push_back(std::move(item));
+        }
+        news();
+    }
 };
 
 struct Page {
@@ -355,9 +353,25 @@ struct Page {
         script->setPageUrl(url);
         if (streaming) {
             // Records the request; the test answers it
-            setEventStreamHandler(*script, [list = streams](const FetchRequest& request, EventStreamCallbacks callbacks) {
-                list->push_back({request, std::move(callbacks)});
-            });
+            EventStreamHost host;
+            host.open = [list = streams](const StreamRequest& request, std::function<void()> news) -> uint64_t {
+                Stream stream;
+                stream.request = request;
+                stream.news = std::move(news);
+                list->push_back(std::move(stream));
+                return list->size();
+            };
+            host.take = [list = streams](uint64_t id) {
+                Stream::Shared& stream = *list->at(id - 1).shared;
+                std::lock_guard<std::mutex> lock(stream.mutex);
+                return std::exchange(stream.waiting, {});
+            };
+            host.giveUp = [list = streams](uint64_t id) {
+                Stream::Shared& stream = *list->at(id - 1).shared;
+                std::lock_guard<std::mutex> lock(stream.mutex);
+                stream.givenUp = true;
+            };
+            setEventStreamHost(*script, std::move(host));
         }
         eval("var log = [];"
              "function watch(es) {"
@@ -415,7 +429,27 @@ TEST(EventSource, InterfaceAndRequest) {
               "https://example.test/app/events?x=1#frag,false,0");
 
     ASSERT_EQ(page.streams->size(), 1u);
-    const FetchRequest& request = page.stream(0).request;
+    const StreamRequest& request = page.stream(0).request;
+    EXPECT_EQ(request.url, "https://example.test/app/events?x=1");
+    EXPECT_FALSE(request.withCredentials);
+    EXPECT_EQ(request.lastEventId, "");
+    EXPECT_FALSE(page.stream(0).aborted());
+    EXPECT_EQ(openEventSourceCount(*page.script), 1u);
+}
+
+/// Requests of a page without a stream host, never answered
+struct FetchPage : Page {
+    std::shared_ptr<std::vector<FetchRequest>> requests = std::make_shared<std::vector<FetchRequest>>();
+    FetchPage() : Page("https://example.test/app/index.html", false) {
+        script->setFetchHandler([list = requests](const FetchRequest& request, FetchDone) { list->push_back(request); });
+    }
+};
+
+TEST(EventSource, WithoutAHostTheRequestIsAFetch) {
+    FetchPage page;
+    page.eval("var es = new EventSource('events?x=1#frag');");
+    ASSERT_EQ(page.requests->size(), 1u);
+    const FetchRequest& request = page.requests->at(0);
     EXPECT_EQ(request.method, "GET");
     EXPECT_EQ(request.url, "https://example.test/app/events?x=1");
     EXPECT_EQ(header(request, "Accept"), "text/event-stream");
@@ -426,7 +460,8 @@ TEST(EventSource, InterfaceAndRequest) {
     EXPECT_EQ(request.initiator, "https://example.test/app/index.html");
     EXPECT_TRUE(request.body.empty());
     EXPECT_FALSE(request.keepalive);
-    EXPECT_FALSE(page.stream(0).aborted());
+    ASSERT_NE(request.aborted, nullptr);
+    EXPECT_FALSE(request.aborted->load());
     EXPECT_EQ(openEventSourceCount(*page.script), 1u);
 }
 
@@ -438,13 +473,23 @@ TEST(EventSource, WithCredentialsAndOtherOrigins) {
                         "[a.withCredentials, a.url, b.withCredentials, b.url, c.withCredentials, c.url].join()"),
               "true,https://other.test/feed,false,https://other.test/feed,false,https://example.test/feed");
     ASSERT_EQ(page.streams->size(), 3u);
-    EXPECT_EQ(page.stream(0).request.credentials, "include");
-    EXPECT_EQ(page.stream(0).request.mode, "cors");
+    EXPECT_TRUE(page.stream(0).request.withCredentials);
+    EXPECT_EQ(page.stream(0).request.url, "https://other.test/feed");
+    EXPECT_FALSE(page.stream(1).request.withCredentials);
+    EXPECT_FALSE(page.stream(2).request.withCredentials);
+
+    // Without a host, as a fetch
+    FetchPage fetched;
+    fetched.eval("new EventSource('https://other.test/feed', { withCredentials: true });"
+                 "new EventSource('//other.test/feed', {}); new EventSource('/feed', null);");
+    ASSERT_EQ(fetched.requests->size(), 3u);
+    EXPECT_EQ(fetched.requests->at(0).credentials, "include");
+    EXPECT_EQ(fetched.requests->at(0).mode, "cors");
     // To another origin only the safelisted Accept goes: no preflight
-    EXPECT_EQ(header(page.stream(0).request, "Accept"), "text/event-stream");
-    EXPECT_EQ(header(page.stream(0).request, "Cache-Control"), "<none>");
-    EXPECT_EQ(page.stream(1).request.credentials, "same-origin");
-    EXPECT_EQ(page.stream(2).request.credentials, "same-origin");
+    EXPECT_EQ(header(fetched.requests->at(0), "Accept"), "text/event-stream");
+    EXPECT_EQ(header(fetched.requests->at(0), "Cache-Control"), "<none>");
+    EXPECT_EQ(fetched.requests->at(1).credentials, "same-origin");
+    EXPECT_EQ(fetched.requests->at(2).credentials, "same-origin");
 }
 
 TEST(EventSource, ConstructorErrors) {
@@ -473,7 +518,7 @@ TEST(EventSource, OpenAndMessages) {
     page.pump();
     EXPECT_EQ(page.eval("take()"), "");
 
-    page.stream(0).open(200, "text/event-stream; charset=utf-8");
+    page.stream(0).open();
     // Nothing happens before the event loop's next turn
     EXPECT_EQ(page.eval("es.readyState"), "0");
     page.pump();
@@ -557,7 +602,7 @@ TEST(EventSource, EachEventIsATaskOfItsOwn) {
 TEST(EventSource, OriginIsTheFinalUrls) {
     Page page;
     page.eval("var es = new EventSource('/events'); es.onmessage = function (e) { log.push(e.origin); };");
-    page.stream(0).open(200, "text/event-stream", "https://feeds.other.test:8443/stream");
+    page.stream(0).open("https://feeds.other.test:8443/stream");
     page.stream(0).send("data: x\n\n");
     page.pump();
     EXPECT_EQ(page.eval("take()"), "https://feeds.other.test:8443");
@@ -576,10 +621,9 @@ TEST(EventSource, ReconnectsAfterTheStreamEnds) {
     EXPECT_EQ(page.eval("es.readyState"), "0");
 
     ASSERT_TRUE(page.pumpUntil([&] { return page.streams->size() == 2; }));
-    const FetchRequest& again = page.stream(1).request;
+    const StreamRequest& again = page.stream(1).request;
     EXPECT_EQ(again.url, "https://example.test/events");
-    EXPECT_EQ(header(again, "Last-Event-ID"), "42");
-    EXPECT_EQ(header(again, "Accept"), "text/event-stream");
+    EXPECT_EQ(again.lastEventId, "42");
     EXPECT_FALSE(page.stream(1).aborted());
 
     // What the first connection still sends is ignored
@@ -607,41 +651,73 @@ TEST(EventSource, ReconnectsAfterANetworkError) {
     EXPECT_EQ(page.eval("take()"), "error 0");
     EXPECT_EQ(page.eval("es.readyState"), "0");
     ASSERT_TRUE(page.pumpUntil([&] { return page.streams->size() == 3; }));
-    EXPECT_EQ(header(page.stream(2).request, "Last-Event-ID"), "<none>");
+    EXPECT_EQ(page.stream(2).request.lastEventId, "");
 
     page.stream(2).open();
     page.pump();
     EXPECT_EQ(page.eval("take()"), "open 1");
 }
 
+TEST(EventSource, AnAnswerThatIsNoStreamFailsWithoutReconnecting) {
+    Page page;
+    page.eval("var es = watch(new EventSource('/events'));");
+    page.stream(0).refuse();
+    page.pump();
+    EXPECT_EQ(page.eval("take()"), "error 2");
+    EXPECT_EQ(page.eval("es.readyState"), "2");
+    EXPECT_TRUE(page.stream(0).aborted());
+    page.pumpFor(30);
+    EXPECT_EQ(page.streams->size(), 1u);
+    EXPECT_EQ(page.eval("take()"), "");
+    EXPECT_EQ(openEventSourceCount(*page.script), 0u);
+}
+
+// A page without a host judges the answer itself; the browser's broker does
+// it for one with a host (stream_broker_tests.cpp has the same cases)
 TEST(EventSource, WrongStatusOrTypeFailsWithoutReconnecting) {
     struct Case { int status; const char* type; };
     const Case cases[] = {{204, "text/event-stream"}, {404, "text/event-stream"}, {500, "text/event-stream"},
                           {200, "text/plain"}, {200, "application/json"}, {200, ""}, {200, "text/event-streams"}};
     for (const Case& c : cases) {
         SCOPED_TRACE(std::to_string(c.status) + " " + c.type);
-        Page page;
+        Page page("https://example.test/app/index.html", false);
+        auto requests = std::make_shared<std::vector<FetchRequest>>();
+        page.script->setFetchHandler([requests, c](const FetchRequest& request, FetchDone done) {
+            requests->push_back(request);
+            FetchResponse response;
+            response.status = c.status;
+            response.url = request.url;
+            if (*c.type) response.headers = {{"Content-Type", c.type}};
+            response.body = "retry: 1\ndata: never\n\n";
+            done(std::move(response));
+        });
         page.eval("var es = watch(new EventSource('/events'));");
-        page.stream(0).open(c.status, c.type);
-        page.stream(0).send("retry: 1\ndata: never\n\n");
-        page.stream(0).end();
         page.pump();
         EXPECT_EQ(page.eval("take()"), "error 2");
         EXPECT_EQ(page.eval("es.readyState"), "2");
-        EXPECT_TRUE(page.stream(0).aborted());
+        ASSERT_EQ(requests->size(), 1u);
+        EXPECT_TRUE(requests->at(0).aborted->load());
         page.pumpFor(30);
-        EXPECT_EQ(page.streams->size(), 1u);
+        EXPECT_EQ(requests->size(), 1u);
         EXPECT_EQ(page.eval("take()"), "");
         EXPECT_EQ(openEventSourceCount(*page.script), 0u);
     }
 }
 
 TEST(EventSource, ContentTypeIsComparedAsAMimeType) {
-    Page page;
-    page.eval("var es = watch(new EventSource('/events'));");
-    page.stream(0).open(200, "  Text/Event-Stream ;charset=UTF-8");
-    page.pump();
-    EXPECT_EQ(page.eval("take()"), "open 1");
+    for (const char* type : {"  Text/Event-Stream ;charset=UTF-8", "text/event-stream; charset=utf-8"}) {
+        Page page("https://example.test/app/index.html", false);
+        page.script->setFetchHandler([type](const FetchRequest& request, FetchDone done) {
+            FetchResponse response;
+            response.status = 200;
+            response.url = request.url;
+            response.headers = {{"Content-Type", type}};
+            done(std::move(response));
+        });
+        page.eval("var es = watch(new EventSource('/events'));");
+        page.pump();
+        EXPECT_EQ(page.eval("take()"), "open 1|error 0");   // (its body is empty, so it ended)
+    }
 }
 
 TEST(EventSource, Close) {
@@ -716,7 +792,7 @@ TEST(EventSource, SeveralSourcesKeepTheirOwnState) {
     EXPECT_EQ(page.eval("[a.readyState, b.readyState].join()"), "1,1");
 }
 
-TEST(EventSource, WithoutAStreamHandlerTheFetchHandlerAnswers) {
+TEST(EventSource, WithoutAHostTheFetchHandlerAnswers) {
     Page page("https://example.test/app/index.html", false);
     auto requests = std::make_shared<std::vector<FetchRequest>>();
     page.script->setFetchHandler([requests](const FetchRequest& request, FetchDone done) {
@@ -856,7 +932,7 @@ TEST(EventSource, EventsWaitWhileThePagesScriptsAreHeld) {
 }
 
 // ---------------------------------------------------------------------------
-// The network side: HTTP response decoder, CORS check, a loopback stream
+// The network side: HTTP response decoder, a loopback stream
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -983,317 +1059,197 @@ TEST(HttpStreamDecoder, BrokenResponses) {
     EXPECT_EQ(cutBody.state(), DecoderState::Failed);
 }
 
-TEST(EventStreamCors, AllowOriginAndCredentials) {
-    const std::string origin = "https://example.test";
-    // Without credentials: the wildcard or the origin itself
-    EXPECT_TRUE(eventStreamCorsAllows({"*"}, {}, origin, false));
-    EXPECT_TRUE(eventStreamCorsAllows({origin}, {}, origin, false));
-    EXPECT_FALSE(eventStreamCorsAllows({}, {}, origin, false));
-    EXPECT_FALSE(eventStreamCorsAllows({"https://other.test"}, {}, origin, false));
-    EXPECT_FALSE(eventStreamCorsAllows({"https://EXAMPLE.test"}, {}, origin, false));
-    EXPECT_FALSE(eventStreamCorsAllows({origin, origin}, {}, origin, false));
-    EXPECT_FALSE(eventStreamCorsAllows({origin + ", https://other.test"}, {}, origin, false));
-    // With credentials: the origin itself and Access-Control-Allow-Credentials: true
-    EXPECT_TRUE(eventStreamCorsAllows({origin}, {"true"}, origin, true));
-    EXPECT_FALSE(eventStreamCorsAllows({"*"}, {"true"}, origin, true));
-    EXPECT_FALSE(eventStreamCorsAllows({origin}, {}, origin, true));
-    EXPECT_FALSE(eventStreamCorsAllows({origin}, {"True"}, origin, true));
-    // After a redirect across origins the request's origin is "null"
-    EXPECT_TRUE(eventStreamCorsAllows({"null"}, {}, "null", false));
-    EXPECT_FALSE(eventStreamCorsAllows({origin}, {}, "null", false));
+/// Reads the body of the wire's answer to its end
+std::string readAll(EventStreamWire& wire, EventStreamWire::Read& last) {
+    std::string body;
+    do {
+        last = wire.read(body);
+    } while (last == EventStreamWire::Read::Data || last == EventStreamWire::Read::Nothing);
+    return body;
 }
-
-namespace {
-
-/// What a stream handler reported, collected from its thread
-struct Reported {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool opened = false;
-    bool closed = false;
-    FetchResponse head;
-    std::string data;
-    std::string closeError;
-
-    EventStreamCallbacks callbacks(const std::shared_ptr<Reported>& self) {
-        EventStreamCallbacks out;
-        out.opened = [self](FetchResponse response) {
-            std::lock_guard<std::mutex> lock(self->mutex);
-            self->opened = true;
-            self->head = std::move(response);
-            self->changed.notify_all();
-        };
-        out.data = [self](std::string bytes) {
-            std::lock_guard<std::mutex> lock(self->mutex);
-            self->data += bytes;
-            self->changed.notify_all();
-        };
-        out.closed = [self](std::string error) {
-            std::lock_guard<std::mutex> lock(self->mutex);
-            self->closed = true;
-            self->closeError = std::move(error);
-            self->changed.notify_all();
-        };
-        return out;
-    }
-
-    bool waitFor(const std::function<bool()>& condition) {
-        std::unique_lock<std::mutex> lock(mutex);
-        return changed.wait_for(lock, std::chrono::seconds(20), condition);
-    }
-};
-
-// The loopback server's sockets. A socket is an int on every platform, as in
-// the code under test: Winsock's SOCKET is cast, INVALID_SOCKET comes out -1.
-#ifdef _WIN32
-const int kSendFlags = 0;
-void startSockets() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        WSADATA data;
-        WSAStartup(MAKEWORD(2, 2), &data);
-    });
-}
-void closeSocket(int fd) { ::closesocket(static_cast<SOCKET>(fd)); }
-#else
-const int kSendFlags = MSG_NOSIGNAL;
-void startSockets() {}
-void closeSocket(int fd) { ::close(fd); }
-#endif
-
-/// A socket listening on a free port of the loopback interface, or -1
-int listenOnLoopback(int& port) {
-    startSockets();
-    const int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return -1;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;
-    socklen_t length = sizeof(address);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::listen(fd, 4) != 0 ||
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        closeSocket(fd);
-        return -1;
-    }
-    port = ntohs(address.sin_port);
-    return fd;
-}
-
-/// The next client of `listener`, or -1
-int acceptClient(int listener) { return static_cast<int>(::accept(listener, nullptr, nullptr)); }
-
-/// Ends an accept() on `listener` that nobody connected to
-void endAccept(int listener, int port) {
-#ifdef _WIN32
-    // Winsock does not wake accept() by shutdown(): a client that connects and
-    // leaves at once does. A server that already has its client never sees it.
-    (void)listener;
-    const SOCKET client = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (client == INVALID_SOCKET) return;
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(static_cast<u_short>(port));
-    ::connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-    ::closesocket(client);
-#else
-    (void)port;
-    ::shutdown(listener, SHUT_RDWR);
-#endif
-}
-
-void sendAll(int fd, const std::string& bytes) {
-    size_t sent = 0;
-    while (sent < bytes.size()) {
-        const auto n = ::send(fd, bytes.data() + sent, bytes.size() - sent, kSendFlags);
-        if (n <= 0) return;
-        sent += static_cast<size_t>(n);
-    }
-}
-
-} // namespace
 
 TEST(NetworkEventStream, ReadsAChunkedStreamFromAServer) {
-    int port = 0;
-    const int listener = listenOnLoopback(port);
-    ASSERT_GE(listener, 0);
     std::string seen;   // the request as the server read it; read after join()
-    std::thread server([listener, &seen] {
-        const int client = acceptClient(listener);
-        if (client < 0) return;
-        char buffer[2048];
-        while (seen.find("\r\n\r\n") == std::string::npos) {
-            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
-            if (n <= 0) break;
-            seen.append(buffer, static_cast<size_t>(n));
-        }
-        sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-                        "b\r\ndata: one\n\n\r\n");
-        sendAll(client, "b\r\ndata: two\n\n\r\n0\r\n\r\n");
-        closeSocket(client);
+    Server server([&seen](Peer& peer) {
+        seen = peer.head;
+        peer.sendRaw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "b\r\ndata: one\n\n\r\n");
+        peer.sendRaw("b\r\ndata: two\n\n\r\n0\r\n\r\n");
     });
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = server.origin() + "/str\xC3\xA9" "am?x=1";
+    // What the wire sets itself, and what would start another header, is left out
+    request.headers = {{"Accept", "text/event-stream"}, {"Last-Event-ID", "7"}, {"Cache-Control", "no-cache"},
+                       {"Cookie", "forged=1"}, {"Host", "other.test"}, {"X-Bad", "a\r\nInjected: 1"}};
+    const EventStreamWire::Answer answer = wire->get(request);
+    EXPECT_EQ(answer.error, "");
+    EXPECT_EQ(answer.status, 200);
+    EXPECT_EQ(answer.statusText, "OK");
+    EventStreamWire::Read last;
+    EXPECT_EQ(readAll(*wire, last), "data: one\n\ndata: two\n\n");
+    EXPECT_EQ(last, EventStreamWire::Read::Ended);
 
-    const std::string origin = "http://127.0.0.1:" + std::to_string(port);
-    FetchRequest request;
-    request.url = origin + "/stream?x=1";
-    request.initiator = origin + "/page.html";
-    request.headers = {{"Accept", "text/event-stream"}, {"Last-Event-ID", "7"}};
-    request.credentials = "omit";
-    request.aborted = std::make_shared<std::atomic<bool>>(false);
-    auto reported = std::make_shared<Reported>();
-    networkEventStreamHandler()(request, reported->callbacks(reported));
-
-    const bool done = reported->waitFor([&] { return reported->closed || (reported->opened && !reported->head.error.empty()); });
-    request.aborted->store(true);
-    endAccept(listener, port);
     server.join();
-    closeSocket(listener);
-    ASSERT_TRUE(done);
-    std::lock_guard<std::mutex> lock(reported->mutex);
-    EXPECT_EQ(reported->head.error, "");
-    EXPECT_EQ(reported->head.status, 200);
-    EXPECT_EQ(reported->head.statusText, "OK");
-    EXPECT_EQ(reported->head.url, origin + "/stream?x=1");
-    EXPECT_EQ(reported->data, "data: one\n\ndata: two\n\n");
-    EXPECT_TRUE(reported->closed);
-    EXPECT_EQ(reported->closeError, "");
-
-    EXPECT_EQ(seen.rfind("GET /stream?x=1 HTTP/1.1\r\n", 0), 0u) << seen;
-    EXPECT_NE(seen.find("\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n"), std::string::npos) << seen;
+    // Only ASCII goes on the request line
+    EXPECT_EQ(seen.rfind("GET /str%C3%A9" "am?x=1 HTTP/1.1\r\n", 0), 0u) << seen;
+    EXPECT_NE(seen.find("\r\nHost: 127.0.0.1:" + std::to_string(server.port()) + "\r\n"), std::string::npos) << seen;
     EXPECT_NE(seen.find("\r\nAccept: text/event-stream\r\n"), std::string::npos) << seen;
     EXPECT_NE(seen.find("\r\nLast-Event-ID: 7\r\n"), std::string::npos) << seen;
     // No cache may answer for the server
     EXPECT_NE(seen.find("\r\nCache-Control: no-cache\r\n"), std::string::npos) << seen;
-    // Within the page's origin no Origin header goes, and without credentials no cookies
     EXPECT_EQ(seen.find("\r\nOrigin:"), std::string::npos) << seen;
     EXPECT_EQ(seen.find("\r\nCookie:"), std::string::npos) << seen;
+    EXPECT_EQ(seen.find("other.test"), std::string::npos) << seen;
+    EXPECT_EQ(seen.find("Injected"), std::string::npos) << seen;
 }
 
-TEST(NetworkEventStream, AnotherOriginMustAllowThePage) {
-    int port = 0;
-    const int listener = listenOnLoopback(port);
-    ASSERT_GE(listener, 0);
-    std::string seen;
-    std::thread server([listener, &seen] {
-        const int client = acceptClient(listener);
-        if (client < 0) return;
-        char buffer[2048];
-        while (seen.find("\r\n\r\n") == std::string::npos) {
-            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
-            if (n <= 0) break;
-            seen.append(buffer, static_cast<size_t>(n));
-        }
-        // No Access-Control-Allow-Origin
-        sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 14\r\n\r\ndata: secret\n\n");
-        closeSocket(client);
-    });
-
-    FetchRequest request;
-    request.url = "http://127.0.0.1:" + std::to_string(port) + "/str\xC3\xA9" "am";
-    request.initiator = "http://page.test/index.html";
-    request.headers = {{"Accept", "text/event-stream"}};
-    request.credentials = "same-origin";
-    request.aborted = std::make_shared<std::atomic<bool>>(false);
-    auto reported = std::make_shared<Reported>();
-    networkEventStreamHandler()(request, reported->callbacks(reported));
-
-    const bool done = reported->waitFor([&] { return reported->opened; });
-    request.aborted->store(true);
-    endAccept(listener, port);
+TEST(NetworkEventStream, TheNextRequestHasAConnectionOfItsOwn) {
+    std::vector<std::string> cookies;
+    Server server([&cookies](Peer& peer) {
+        cookies.push_back(peer.header("Cookie"));
+        peer.sendRaw(cookies.size() == 1 ? "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 3\r\n\r\nold"
+                                         : "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew");
+    }, 2);
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = server.origin() + "/first";
+    request.cookies = "sid=1";
+    EXPECT_EQ(wire->get(request).status, 302);   // (whether to follow it is not the wire's to say)
+    request.url = server.origin() + "/next";
+    request.cookies.clear();
+    EXPECT_EQ(wire->get(request).status, 200);
+    EventStreamWire::Read last;
+    EXPECT_EQ(readAll(*wire, last), "new");
     server.join();
-    closeSocket(listener);
-    ASSERT_TRUE(done);
-    std::lock_guard<std::mutex> lock(reported->mutex);
-    // The page learns nothing of the response
-    EXPECT_NE(reported->head.error, "");
-    EXPECT_EQ(reported->head.status, 0);
-    EXPECT_EQ(reported->data, "");
-    EXPECT_NE(seen.find("\r\nOrigin: http://page.test\r\n"), std::string::npos) << seen;
-    EXPECT_EQ(seen.find("\r\nCookie:"), std::string::npos) << seen;
-    // Only ASCII goes on the request line
-    EXPECT_EQ(seen.rfind("GET /str%C3%A9" "am HTTP/1.1\r\n", 0), 0u) << seen;
+    EXPECT_EQ(cookies, (std::vector<std::string>{"sid=1", ""}));
 }
 
-// The browser says which cookies go with a stream, and takes those it sets
-TEST(NetworkEventStream, CookiesComeFromThePolicy) {
-    int port = 0;
-    const int listener = listenOnLoopback(port);
-    ASSERT_GE(listener, 0);
-    std::string seen;
-    std::thread server([listener, &seen] {
-        const int client = acceptClient(listener);
-        if (client < 0) return;
-        char buffer[2048];
-        while (seen.find("\r\n\r\n") == std::string::npos) {
-            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
-            if (n <= 0) break;
-            seen.append(buffer, static_cast<size_t>(n));
-        }
-        sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n"
-                        "Content-Length: 11\r\n\r\ndata: one\n\n");
-        closeSocket(client);
-    });
+TEST(NetworkEventStream, ABodyThatIsCutOffIsBroken) {
+    Server server([](Peer& peer) { peer.sendRaw("HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\ndata: x\n\n"); });
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = server.origin() + "/";
+    ASSERT_EQ(wire->get(request).status, 200);
+    EventStreamWire::Read last;
+    EXPECT_EQ(readAll(*wire, last), "data: x\n\n");
+    EXPECT_EQ(last, EventStreamWire::Read::Broken);
+}
 
-    const std::string origin = "http://127.0.0.1:" + std::to_string(port);
-    std::mutex mutex;
-    std::vector<std::string> stored;
-    EventStreamPolicy policy;
-    policy.cookiesFor = [](const std::string& url, const std::string& credentials) {
-        return "sid=" + credentials + url.substr(url.rfind('/'));
-    };
-    policy.storeCookies = [&](const std::string&, const std::string&, const std::vector<std::string>& setCookies) {
-        std::lock_guard<std::mutex> lock(mutex);
-        stored = setCookies;
-    };
-    FetchRequest request;
-    request.url = origin + "/stream";
-    request.initiator = origin + "/";
-    request.credentials = "same-origin";
-    request.aborted = std::make_shared<std::atomic<bool>>(false);
-    auto reported = std::make_shared<Reported>();
-    networkEventStreamHandler(policy)(request, reported->callbacks(reported));
-    const bool done = reported->waitFor([&] { return reported->closed; });
-    request.aborted->store(true);
-    endAccept(listener, port);
-    server.join();
-    closeSocket(listener);
-    ASSERT_TRUE(done);
-    EXPECT_NE(seen.find("\r\nCookie: sid=same-origin/stream\r\n"), std::string::npos) << seen;
-    std::lock_guard<std::mutex> lock(mutex);
-    EXPECT_EQ(stored, (std::vector<std::string>{"a=1", "b=2"}));
+TEST(NetworkEventStream, ACompressedStreamIsRefused) {
+    Server server([](Peer& peer) {
+        peer.sendRaw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n"
+                     "Content-Length: 3\r\n\r\nabc");
+    });
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = server.origin() + "/";
+    const EventStreamWire::Answer answer = wire->get(request);
+    EXPECT_EQ(answer.status, 0);
+    EXPECT_NE(answer.error, "");
 }
 
 TEST(NetworkEventStream, ARefusedConnectionIsANetworkError) {
     // A port nobody listens on: it was free a moment ago
-    int port = 0;
-    const int listener = listenOnLoopback(port);
-    ASSERT_GE(listener, 0);
-    closeSocket(listener);
-
-    FetchRequest request;
-    request.url = "http://127.0.0.1:" + std::to_string(port) + "/stream";
-    request.initiator = "http://127.0.0.1:" + std::to_string(port) + "/";
-    request.credentials = "omit";
-    request.aborted = std::make_shared<std::atomic<bool>>(false);
-    auto reported = std::make_shared<Reported>();
-    networkEventStreamHandler()(request, reported->callbacks(reported));
-    ASSERT_TRUE(reported->waitFor([&] { return reported->opened; }));
-    std::lock_guard<std::mutex> lock(reported->mutex);
-    EXPECT_NE(reported->head.error, "");
-    EXPECT_FALSE(reported->closed);
+    std::string origin;
+    {
+        Server server([](Peer&) {}, 0);
+        origin = server.origin();
+    }
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = origin + "/stream";
+    const EventStreamWire::Answer answer = wire->get(request);
+    EXPECT_NE(answer.error, "");
+    EXPECT_EQ(answer.status, 0);
 }
 
-TEST(NetworkEventStream, AnHttpsPageGetsNoHttpStream) {
-    FetchRequest request;
-    request.url = "http://127.0.0.1:9/stream";
-    request.initiator = "https://example.test/";
-    request.aborted = std::make_shared<std::atomic<bool>>(false);
-    auto reported = std::make_shared<Reported>();
-    networkEventStreamHandler()(request, reported->callbacks(reported));
-    ASSERT_TRUE(reported->waitFor([&] { return reported->opened; }));
-    std::lock_guard<std::mutex> lock(reported->mutex);
-    EXPECT_NE(reported->head.error, "");
+TEST(NetworkEventStream, ATlsHandshakeThatNeverEndsHoldsNobody) {
+    Server server(neverEndingTls, 1, false);
+    std::atomic<bool> cancelled{false};
+    const auto wire = networkEventStreamWire([&cancelled] { return cancelled.load(); });
+    EventStreamWire::Request request;
+    request.url = "https" + server.origin().substr(4) + "/";
+    std::thread closes([&cancelled] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        cancelled.store(true);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    EXPECT_EQ(wire->get(request).status, 0);
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(3));
+    closes.join();
+}
+
+namespace {
+
+/// An event stream over TLS whose server then sends only records without data
+Server endlessRecords(bool reads) {
+    (void)TestCertificate::get();
+    return Server([reads](Peer& peer) {
+        TlsPeer tls(peer);
+        if (!tls.readHead()) return;
+        tls.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        tls.sendKeyUpdates(reads);
+    }, 1, false);
+}
+
+} // namespace
+
+TEST(NetworkEventStream, RecordsWithoutDataHoldNobody) {
+    Server server = endlessRecords(true);
+    std::atomic<bool> cancelled{false};
+    const auto wire = networkEventStreamWire([&cancelled] { return cancelled.load(); });
+    EventStreamWire::Request request;
+    request.url = "https://localhost:" + std::to_string(server.port()) + "/";
+    ASSERT_EQ(wire->get(request).status, 200);
+    std::thread closes([&cancelled] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        cancelled.store(true);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    std::string body;
+    EventStreamWire::Read read;
+    while ((read = wire->read(body)) == EventStreamWire::Read::Nothing) {}
+    EXPECT_EQ(read, EventStreamWire::Read::Broken);
+    EXPECT_TRUE(cancelled.load());
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(4));
+    closes.join();
+}
+
+TEST(NetworkEventStream, AServerThatTakesNoAnswersIsWaitedFor) {
+    Server server = endlessRecords(false);
+    const auto wire = networkEventStreamWire([] { return false; });
+    EventStreamWire::Request request;
+    request.url = "https://localhost:" + std::to_string(server.port()) + "/";
+    ASSERT_EQ(wire->get(request).status, 200);
+    // Once nothing more fits between the two, the reads are far apart
+    int reads = 1000;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (reads > 20 && std::chrono::steady_clock::now() < end) {
+        reads = 0;
+        const auto second = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        std::string body;
+        for (; std::chrono::steady_clock::now() < second; ++reads) ASSERT_EQ(wire->read(body), EventStreamWire::Read::Nothing);
+    }
+    EXPECT_LE(reads, 20);
+}
+
+TEST(NetworkEventStream, OneNobodyWantsAnyMoreEnds) {
+    std::atomic<bool> cancelled{false};
+    Server server([&cancelled](Peer& peer) {
+        peer.sendRaw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        cancelled.store(true);
+        peer.readFrame();   // returns when the client hangs up
+    });
+    auto wire = networkEventStreamWire([&cancelled] { return cancelled.load(); });
+    EventStreamWire::Request request;
+    request.url = server.origin() + "/";
+    wire->get(request);
+    std::string body;
+    while (!cancelled.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(wire->read(body), EventStreamWire::Read::Broken);
+    wire.reset();
+    server.join();
 }
 
 // ---------------------------------------------------------------------------

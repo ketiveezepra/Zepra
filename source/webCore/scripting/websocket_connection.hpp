@@ -56,35 +56,52 @@ struct WebSocketEvent {
     std::string error;                    ///< Closed and failed: why, for the console
 };
 
-class WebSocketConnection : public std::enable_shared_from_this<WebSocketConnection> {
+/// What the owner of a connection uses: WebSocketConnection, or a test's own
+class WebSocketWire {
 public:
-    /// Starts connecting. `notify` is called on the connection's thread
-    /// whenever events were queued; it must be safe to call from there.
-    static std::shared_ptr<WebSocketConnection> start(WebSocketRequest request, std::function<void()> notify);
-
-    ~WebSocketConnection();
-    WebSocketConnection(const WebSocketConnection&) = delete;
-    WebSocketConnection& operator=(const WebSocketConnection&) = delete;
+    virtual ~WebSocketWire() = default;
 
     /// Queues a message. Dropped once close() or abandon() was called.
-    void send(std::string payload, bool binary);
+    virtual void send(std::string payload, bool binary) = 0;
 
     /// Starts the closing handshake with `code` (negative: a Close frame
     /// without a code) and `reason`. Before the connection is established
     /// this fails it instead. `unopened` says the owner has not taken the
     /// Open event yet: the connection then fails even when its handshake
     /// has ended meanwhile, so the owner never sees it open.
-    void close(int code, const std::string& reason, bool unopened = false);
+    virtual void close(int code, const std::string& reason, bool unopened = false) = 0;
 
     /// The owner is gone: an established connection is told 1001 (going
     /// away), the socket is closed and no further event is queued.
-    void abandon();
+    virtual void abandon() = 0;
 
     /// Bytes of messages queued by send() and not yet written to the network
-    size_t bufferedAmount() const { return buffered_.load(); }
+    virtual size_t bufferedAmount() const = 0;
 
     /// The events since the last call, in order. Closed is always the last.
-    std::vector<WebSocketEvent> takeEvents();
+    /// While messages of more than kMaxUnreadBytes wait to be taken, nothing
+    /// more is read off the network: the server has to wait too.
+    virtual std::vector<WebSocketEvent> takeEvents() = 0;
+
+    static constexpr size_t kMaxUnreadBytes = 16 * 1024 * 1024;
+};
+
+class WebSocketConnection : public WebSocketWire, public std::enable_shared_from_this<WebSocketConnection> {
+public:
+    /// Starts connecting. `notify` is called on the connection's thread
+    /// whenever events were queued or messages were written; it must be safe
+    /// to call from there.
+    static std::shared_ptr<WebSocketConnection> start(WebSocketRequest request, std::function<void()> notify);
+
+    ~WebSocketConnection() override;
+    WebSocketConnection(const WebSocketConnection&) = delete;
+    WebSocketConnection& operator=(const WebSocketConnection&) = delete;
+
+    void send(std::string payload, bool binary) override;
+    void close(int code, const std::string& reason, bool unopened = false) override;
+    void abandon() override;
+    size_t bufferedAmount() const override { return buffered_.load(); }
+    std::vector<WebSocketEvent> takeEvents() override;
 
     // ---- pieces of the protocol, exposed for tests ----
 
@@ -107,6 +124,7 @@ private:
     void run();
     void wake();
     void emit(WebSocketEvent event);
+    bool mustWait();
 
     WebSocketRequest request_;
     std::function<void()> notify_;
@@ -114,6 +132,8 @@ private:
     mutable std::mutex mutex_;
     std::deque<Outgoing> outgoing_;
     std::vector<WebSocketEvent> events_;
+    size_t unread_ = 0;         // what the messages in events_ take
+    bool waiting_ = false;      // the thread reads nothing until they are taken
     bool closeRequested_ = false;
     bool closeFails_ = false;   // close() of an owner that has not seen the connection open
     int closeCode_ = -1;

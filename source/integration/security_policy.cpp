@@ -578,6 +578,21 @@ std::string referrerFor(const std::string& initiatorUrl, const std::string& targ
     return origin.serialize() + "/";
 }
 
+std::string referrerUnder(const std::string& policy, const std::string& initiatorUrl, const std::string& targetUrl) {
+    if (policy == "no-referrer" || !isHttpScheme(initiatorUrl)) return "";
+    const bool same = sameOrigin(initiatorUrl, targetUrl);
+    const bool downgrade = schemeOf(initiatorUrl) == "https" && schemeOf(targetUrl) != "https";
+    const std::string whole = withoutUserinfo(withoutFragment(initiatorUrl));
+    const std::string origin = originOf(initiatorUrl).serialize() + "/";
+    if (policy == "unsafe-url") return whole;
+    if (policy == "origin") return origin;
+    if (policy == "origin-when-cross-origin") return same ? whole : origin;
+    if (policy == "same-origin") return same ? whole : "";
+    if (policy == "strict-origin") return downgrade ? "" : origin;
+    if (policy == "no-referrer-when-downgrade") return downgrade ? "" : whole;
+    return referrerFor(initiatorUrl, targetUrl);
+}
+
 void applyInitiatorHeaders(HeaderList& headers, const std::string& method, const std::string& initiatorUrl,
                            const std::string& targetUrl, RequestKind kind) {
     if (initiatorUrl.empty()) return;

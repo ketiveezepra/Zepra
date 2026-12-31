@@ -7,6 +7,7 @@
 
 #include "broker/frame_registry.hpp"
 
+#include "idn.hpp"
 #include "site.hpp"
 
 #include <openssl/rand.h>
@@ -57,8 +58,13 @@ bool settle(FrameRecord& record) {
     if (record.kind != Requester::File) record.localFolder.clear();
     if (record.localFolder.empty()) record.realFolders.clear();
     if (Sec::schemeOf(record.rulesUrl()) == "https") record.insideSecurePage = true;
-    if (record.pageId == record.tabId) record.topSite = record.ownSite();
-    else if (!record.aroundKnown) record.insideSecurePage = true;   // (nobody said what is around it)
+    if (record.pageId == record.tabId) {
+        record.topSite = record.ownSite();
+        record.ancestorOrigins.clear();
+    } else if (!record.aroundKnown) {   // (nobody said what is around it: the strict answers)
+        record.insideSecurePage = true;
+        record.ancestorOrigins = {"null"};
+    }
     // The cookie jar takes an empty initiator for the user
     if (record.cookieInitiator.empty()) record.cookieInitiator = Sec::kOpaqueInitiator;
     return true;
@@ -70,6 +76,10 @@ bool hostIsUnambiguous(const std::string& url) {
     std::string host = Sec::originOf(url).host;
     if (!host.empty() && host.back() == '.') host.pop_back();
     return !host.empty() && host == Net::hostOfUrl(url);
+}
+
+std::string settledUrl(const std::string& resolved) {
+    return Sec::withoutUserinfo(Sec::withoutFragment(Net::Idn::asciiUrl(resolved)));
 }
 
 std::string siteOf(const std::string& url) {
@@ -121,6 +131,10 @@ std::string FrameRecord::initiatorUrl() const {
     return kind == Requester::Site && origin.opaque ? std::string(Sec::kOpaqueInitiator) : rulesUrl();
 }
 
+std::string FrameRecord::requestOrigin() const {
+    return kind == Requester::Site ? origin.serialize() : std::string("null");
+}
+
 Sec::MixedContent FrameRecord::mixedContent(const std::string& target, Sec::RequestKind kind) const {
     return Sec::mixedContentCheck(insideSecurePage ? "https:" : rulesUrl(), target, kind);
 }
@@ -128,7 +142,14 @@ Sec::MixedContent FrameRecord::mixedContent(const std::string& target, Sec::Requ
 void FrameRecord::setAround(const FrameRecord& around) {
     topSite = around.topSite;
     insideSecurePage = around.insideSecurePage;
+    ancestorOrigins = around.frameAncestors();
     aroundKnown = true;
+}
+
+std::vector<std::string> FrameRecord::frameAncestors() const {
+    std::vector<std::string> all{requestOrigin()};
+    all.insert(all.end(), ancestorOrigins.begin(), ancestorOrigins.end());
+    return all;
 }
 
 std::string FrameRecord::ownSite() const {
@@ -187,9 +208,27 @@ bool FrameRegistry::setDocumentUrl(FrameToken token, const std::string& url) {
     return true;
 }
 
-void FrameRegistry::revoke(FrameToken token) {
+void FrameRegistry::addFramePolicies(FrameToken token, const FramePolicy::ContentPolicies& policies) {
     std::lock_guard<std::mutex> lock(mutex_);
-    records_.erase(token.value());
+    auto it = records_.find(token.value());
+    if (it == records_.end()) return;
+    FramePolicy::ContentPolicies& own = it->second.framePolicies;
+    own.insert(own.end(), policies.begin(), policies.end());
+}
+
+void FrameRegistry::revoke(FrameToken token) {
+    std::function<void(FrameToken)> listener;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (records_.erase(token.value()) == 0) return;
+        listener = revoked_;
+    }
+    if (listener) listener(token);
+}
+
+void FrameRegistry::onRevoked(std::function<void(FrameToken)> listener) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    revoked_ = std::move(listener);
 }
 
 std::optional<FrameRecord> FrameRegistry::lookup(FrameToken token) const {
