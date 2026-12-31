@@ -1450,7 +1450,7 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     } else if (type == "application/pdf") {
         auto pdf = nxrender::pdf::Document::OpenFromMemory(answer.body);
         const int pages = pdf ? pdf->GetPageCount() : 0;
-        shown.html = pages > 0 ? ZepraBrowser::UI::getPdfViewerHTML(htmlEscape(name), pages,
+        shown.html = pages > 0 ? ZepraBrowser::UI::getPdfViewerHTML(name, pages,
                                                                     [&pdf](int page) { return pdf->ExtractText(page); })
                                : std::string("<html><body>This PDF document could not be read.</body></html>");
     } else if (std::find(textTypes.begin(), textTypes.end(), type) != textTypes.end()) {
