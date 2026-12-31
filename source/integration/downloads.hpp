@@ -3,8 +3,8 @@
 //
 // The browser's download engine. A download runs on its own thread and asks
 // the server for the file in ranges (2 MiB at a time) so it can show
-// progress and stop between ranges; a server that ignores Range sends the
-// whole file in one answer. With more than one connection (the "fast
+// progress and stop between ranges; the one answer of a server that ignores
+// Range is written to disk as it arrives. With more than one connection (the "fast
 // downloads" setting) the ranges after the first are fetched by several
 // threads at once, each writing its pieces at their place in the file, the
 // way download accelerators work; a server without ranges still gets one. The file is written as "<name>.part" and renamed
@@ -17,6 +17,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ZepraBrowser::Downloads {
@@ -85,8 +87,43 @@ struct RangeResponse {
     std::string body;
 };
 
-/// Fetches url; with from >= 0 it asks for bytes from..to (to inclusive)
-using RangeFetcher = std::function<RangeResponse(const std::string& url, int64_t from, int64_t to)>;
+/// What a fetcher asks while a request runs, on the request's thread. Each may be empty.
+struct Receiver {
+    /// Now and then, also while nothing arrives: false gives the request up
+    std::function<bool()> wanted;
+    /// The answer is the whole file, not the range asked for: its head (no
+    /// body) and its length, -1 when unknown. The body then goes to write()
+    /// and not into the answer; false gives the request up.
+    std::function<bool(const RangeResponse& head, int64_t length)> wholeFile;
+    std::function<bool(const char* data, size_t size)> write;
+};
+
+/// Fetches url; with from >= 0 it asks for bytes from..to (to inclusive).
+/// Made from a function of (url, from, to, receiver), or of (url, from, to)
+/// when it has its answers in memory anyway.
+class RangeFetcher {
+public:
+    RangeFetcher() = default;
+    template <typename F>
+        requires(!std::is_same_v<std::decay_t<F>, RangeFetcher> &&
+                 (std::is_invocable_r_v<RangeResponse, F&, const std::string&, int64_t, int64_t> ||
+                  std::is_invocable_r_v<RangeResponse, F&, const std::string&, int64_t, int64_t, const Receiver&>))
+    RangeFetcher(F fetch) {
+        if constexpr (std::is_invocable_r_v<RangeResponse, F&, const std::string&, int64_t, int64_t, const Receiver&>) {
+            fetch_ = std::move(fetch);
+        } else {
+            fetch_ = [fetch = std::move(fetch)](const std::string& url, int64_t from, int64_t to,
+                                                const Receiver&) mutable { return fetch(url, from, to); };
+        }
+    }
+    explicit operator bool() const { return (bool)fetch_; }
+    RangeResponse operator()(const std::string& url, int64_t from, int64_t to, const Receiver& receiver = {}) const {
+        return fetch_(url, from, to, receiver);
+    }
+
+private:
+    std::function<RangeResponse(const std::string&, int64_t, int64_t, const Receiver&)> fetch_;
+};
 
 enum class State { Starting, InProgress, Completed, Failed, Cancelled };
 

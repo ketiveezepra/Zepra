@@ -289,6 +289,7 @@ if(USE_NXRENDER)
         source/integration/packs.cpp
         source/integration/crash_log.cpp
         source/integration/downloads.cpp
+        source/integration/download_fetch.cpp
         source/integration/updater.cpp
         source/integration/account.cpp
         source/integration/local_accounts.cpp
@@ -427,6 +428,7 @@ else()
         source/integration/packs.cpp
         source/integration/crash_log.cpp
         source/integration/downloads.cpp
+        source/integration/download_fetch.cpp
         source/integration/updater.cpp
         source/integration/account.cpp
         source/integration/local_accounts.cpp

@@ -107,38 +107,10 @@ static void userDataTick() {
     }
 }
 
-static DL::RangeResponse fetchDownloadRange(const std::string& url, int64_t from, int64_t to) {
-    DL::RangeResponse out;
-    try {
-        Zepra::Networking::HttpClientConfig config;
-        config.connectTimeoutMs = 15000;
-        config.readTimeoutMs = 60000;
-        config.followRedirects = true;
-        config.maxRedirects = 10;
-        config.verifySsl = true;
-        config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
-        config.useCookies = true;
-        config.cookieContext.initiator = jarInitiator(ZepraBrowser::Broker::Requester::User, {});   // who downloads
-        Zepra::Networking::HttpClient client(config);
-        Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);
-        request.setHeader("Accept-Encoding", "identity");   // byte ranges of the file itself
-        if (from >= 0) request.setHeader("Range", "bytes=" + std::to_string(from) + "-" + std::to_string(to));
-        auto response = client.send(request);
-        if (response.hasError()) {
-            out.error = response.error();
-            return out;
-        }
-        out.status = response.statusCode();
-        out.contentType = response.header("Content-Type");
-        out.contentDisposition = response.header("Content-Disposition");
-        out.contentRange = response.header("Content-Range");
-        out.finalUrl = response.url().empty() ? url : response.url();
-        const auto& body = response.body();
-        out.body.assign(body.begin(), body.end());
-    } catch (const std::exception& e) {
-        out.error = e.what();
-    }
-    return out;
+static DL::RangeResponse fetchDownloadRange(const std::string& url, int64_t from, int64_t to,
+                                            const DL::Receiver& receiver) {
+    return DL::fetchOverHttp(url, from, to, receiver,
+                             jarInitiator(ZepraBrowser::Broker::Requester::User, {}));   // who downloads
 }
 
 // The account's requests: no cookies, since the tokens say who asks, and

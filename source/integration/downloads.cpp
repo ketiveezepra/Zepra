@@ -419,6 +419,8 @@ static std::string fetchPiecesInParallel(const std::string& url, const std::stri
         stop = true;
     };
 
+    Receiver receiver;
+    receiver.wanted = [&]() { return !stop.load() && !cancelled.load(); };
     auto worker = [&]() {
         std::fstream file(partPath, std::ios::binary | std::ios::in | std::ios::out);
         if (!file) return setError("Cannot write to " + partPath);
@@ -430,7 +432,7 @@ static std::string fetchPiecesInParallel(const std::string& url, const std::stri
             bool done = false;
             // A dropped connection is retried: with many at once one fails now and then
             for (int attempt = 0; attempt < 3 && !done && !stop.load() && !cancelled.load(); attempt++) {
-                RangeResponse part = fetch(url, at, to);
+                RangeResponse part = fetch(url, at, to, receiver);
                 int64_t a, b, t;
                 if (part.status != 206) {
                     pieceError = part.status == 0 ? (part.error.empty() ? "Network error" : part.error)
@@ -486,30 +488,15 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
         impl->finish(id, state, error);
     };
 
-    // The first answer decides the name and whether the server takes ranges
-    RangeResponse first = fetch(url, 0, Manager::kChunkSize - 1);
-    if (first.status == 416) first = fetch(url, -1, -1);   // an empty file has no byte 0
-    if (cancelled->load()) return fail(State::Cancelled, "");
-    if (first.status == 0) return fail(State::Failed, first.error.empty() ? "Network error" : first.error);
-    if (first.status >= 400) return fail(State::Failed, "Server answered " + std::to_string(first.status));
-
-    bool ranged = false;
-    if (first.status == 206) {
-        int64_t a, b, t;
-        if (parseContentRange(first.contentRange, a, b, t) && a == 0) {
-            ranged = true;
-            total = t;
-        }
-    }
-    if (!ranged) total = (int64_t)first.body.size();   // the whole file came at once
-
-    // The page's link names files of its own origin only: one
-    // it was redirected to elsewhere is called what that server says
-    if (!first.finalUrl.empty() && !Security::sameOrigin(url, first.finalUrl)) linkName.clear();
-    std::string name = fixedName.empty()
-        ? suggestedFilename(first.finalUrl.empty() ? url : first.finalUrl, first.contentDisposition, first.contentType, linkName)
-        : sanitizeFilename(fixedName);
-    {
+    // Names the download after its first answer and opens its .part file
+    std::string name;
+    auto open = [&](const RangeResponse& answer, int pieces) -> bool {
+        // The page's link names files of its own origin only: one
+        // it was redirected to elsewhere is called what that server says
+        if (!answer.finalUrl.empty() && !Security::sameOrigin(url, answer.finalUrl)) linkName.clear();
+        name = fixedName.empty()
+            ? suggestedFilename(answer.finalUrl.empty() ? url : answer.finalUrl, answer.contentDisposition, answer.contentType, linkName)
+            : sanitizeFilename(fixedName);
         std::lock_guard<std::mutex> lock(impl->mutex);
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -519,21 +506,15 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
         if (Info* info = impl->find(id)) {
             info->filename = fs::path(path).filename().string();
             info->path = path;
-            info->mimeType = essence(first.contentType);
+            info->mimeType = essence(answer.contentType);
             info->state = State::InProgress;
             info->total = total;
-            // As many as there are pieces left after the first, at most
-            int64_t rest = ranged ? (total - (int64_t)first.body.size() + Manager::kChunkSize - 1) / Manager::kChunkSize : 0;
-            info->connections = (int)std::max<int64_t>(1, std::min<int64_t>(connections, rest));
+            info->connections = pieces;
         }
         impl->bump();
-    }
-    if (!out) return fail(State::Failed, "Cannot write to " + dir);
-
-    auto write = [&](const std::string& body) -> bool {
-        out.write(body.data(), (std::streamsize)body.size());
-        if (!out) return false;
-        received += (int64_t)body.size();
+        return (bool)out;
+    };
+    auto showProgress = [&]() {
         double secs = std::chrono::duration<double>(Clock::now() - started).count();
         std::lock_guard<std::mutex> lock(impl->mutex);
         if (Info* info = impl->find(id)) {
@@ -541,10 +522,71 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
             info->bytesPerSecond = secs > 0.05 ? received / secs : 0;
         }
         impl->bump();
+    };
+
+    // The first answer decides the name and whether the server takes ranges.
+    // One without ranges sends the whole file: written as it arrives
+    bool streamed = false;
+    std::string diskError;
+    Clock::time_point shown;
+    Receiver receiver;
+    receiver.wanted = [&]() { return !cancelled->load(); };
+    Receiver firstReceiver = receiver;
+    firstReceiver.wholeFile = [&](const RangeResponse& head, int64_t length) {
+        streamed = true;
+        total = length;
+        if (!open(head, 1)) diskError = "Cannot write to " + dir;
+        return diskError.empty();
+    };
+    firstReceiver.write = [&](const char* data, size_t size) {
+        if (cancelled->load()) return false;
+        out.write(data, (std::streamsize)size);
+        if (!out) {
+            diskError = "Disk write failed";
+            return false;
+        }
+        received += (int64_t)size;
+        if (Clock::now() - shown >= std::chrono::milliseconds(100)) {
+            shown = Clock::now();
+            showProgress();
+        }
+        return true;
+    };
+    RangeResponse first = fetch(url, 0, Manager::kChunkSize - 1, firstReceiver);
+    if (first.status == 416) first = fetch(url, -1, -1, firstReceiver);   // an empty file has no byte 0
+    if (cancelled->load()) return fail(State::Cancelled, "");
+    if (!diskError.empty()) return fail(State::Failed, diskError);
+    if (first.status == 0) return fail(State::Failed, first.error.empty() ? "Network error" : first.error);
+    if (first.status >= 400) return fail(State::Failed, "Server answered " + std::to_string(first.status));
+
+    bool ranged = false;
+    if (!streamed && first.status == 206) {
+        int64_t a, b, t;
+        if (parseContentRange(first.contentRange, a, b, t) && a == 0) {
+            ranged = true;
+            total = t;
+        }
+    }
+    if (!ranged && !streamed) total = (int64_t)first.body.size();   // the whole file came at once
+
+    if (!streamed) {
+        // As many as there are pieces left after the first, at most
+        int64_t rest = ranged ? (total - (int64_t)first.body.size() + Manager::kChunkSize - 1) / Manager::kChunkSize : 0;
+        if (!open(first, (int)std::max<int64_t>(1, std::min<int64_t>(connections, rest)))) {
+            return fail(State::Failed, "Cannot write to " + dir);
+        }
+    }
+
+    auto write = [&](const std::string& body) -> bool {
+        out.write(body.data(), (std::streamsize)body.size());
+        if (!out) return false;
+        received += (int64_t)body.size();
+        showProgress();
         return true;
     };
 
-    if (!write(first.body)) return fail(State::Failed, "Disk write failed");
+    if (streamed) showProgress();
+    else if (!write(first.body)) return fail(State::Failed, "Disk write failed");
 
     // Fast downloads: the rest of the file over several connections at once
     if (ranged && connections > 1 && total > received) {
@@ -557,13 +599,7 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
                                                   [&](int64_t bytes) {
             std::lock_guard<std::mutex> lock(progressMutex);
             received += bytes;
-            double secs = std::chrono::duration<double>(Clock::now() - started).count();
-            std::lock_guard<std::mutex> infoLock(impl->mutex);
-            if (Info* info = impl->find(id)) {
-                info->received = received;
-                info->bytesPerSecond = secs > 0.05 ? received / secs : 0;
-            }
-            impl->bump();
+            showProgress();
         });
         if (cancelled->load()) return fail(State::Cancelled, "");
         if (!error.empty()) return fail(State::Failed, error);
@@ -573,7 +609,7 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
         if (cancelled->load()) return fail(State::Cancelled, "");
         int64_t to = received + Manager::kChunkSize - 1;
         if (total > 0) to = std::min(to, total - 1);
-        RangeResponse part = fetch(url, received, to);
+        RangeResponse part = fetch(url, received, to, receiver);
         if (cancelled->load()) return fail(State::Cancelled, "");
         if (part.status == 416 && total < 0) break;    // past the end of a file of unknown size
         if (part.status != 206) {
@@ -588,7 +624,10 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
         if (!write(part.body)) return fail(State::Failed, "Disk write failed");
     }
 
-    out.close();
+    if (out.is_open()) {
+        out.close();   // writes what is still buffered
+        if (!out) return fail(State::Failed, "Disk write failed");
+    }
     if (cancelled->load()) return fail(State::Cancelled, "");
     if (isDangerousFile(name) || isDangerousFile(path)) {
         // A program or script: it keeps its .part name until the user keeps it
@@ -609,7 +648,7 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
 Manager::Manager() : impl_(std::make_shared<Impl>()) { impl_->dir = UserData::defaultDownloadDir(); }
 
 Manager::~Manager() {
-    // Running downloads hold the Impl and stop at their next range
+    // Running downloads hold the Impl and stop soon
     std::lock_guard<std::mutex> lock(impl_->mutex);
     for (auto& [id, flag] : impl_->cancelFlags) flag->store(true);
 }
