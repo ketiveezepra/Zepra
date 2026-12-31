@@ -277,6 +277,10 @@ struct NavigationTiming {
     }
 };
 
+/// Time the script running on this thread waited for another process: it is not
+/// charged to the script's time limit, within the bound for layout it asks for
+void excludeWaitFromScriptTime(std::chrono::steady_clock::duration waited);
+
 class ScriptContext {
 public:
     ScriptContext();

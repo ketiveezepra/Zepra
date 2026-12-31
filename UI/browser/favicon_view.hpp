@@ -21,7 +21,7 @@ static constexpr size_t kMaxFaviconTextures = 256;
 
 /// The texture of the host's icon, made (again) when its pixels changed; 0 for none
 static uint32_t faviconTexture(const std::string& host) {
-    if (host.empty()) return 0;
+    if (host.empty() || isolating()) return 0;   // (sites made them: not decoded here)
     uint64_t version = 0;
     const FI::Image* image = FI::service().lookup(host, &version);
     auto it = g_faviconTextures.find(host);
@@ -130,7 +130,7 @@ static std::vector<FI::IconLink> usableIconLinks(std::vector<FI::IconLink> links
 
 /// The committed page of the active tab: its <link rel=icon> elements from the DOM
 static void faviconsPageCommitted(const Tab& tab) {
-    if (tab.showingErrorPage || FI::hostKey(tab.url).empty()) return;
+    if (tab.showingErrorPage || isolating() || FI::hostKey(tab.url).empty()) return;
     std::vector<FI::IconLink> links;
 #ifdef USE_WEBCORE
     if (g_document) {
@@ -153,7 +153,7 @@ static void faviconsPageCommitted(const Tab& tab) {
 /// A page that loaded in a background tab: the links read from its HTML
 static void faviconsPageParked(const Tab& tab, const std::string& url, const std::string& html,
                                const std::string& mimeType) {
-    if (FI::hostKey(url).empty()) return;
+    if (isolating() || FI::hostKey(url).empty()) return;
     std::vector<FI::IconLink> links;
     if (mimeType.empty() || mimeType.find("html") != std::string::npos) {
         for (FI::IconLink& l : FI::scanHtmlForIconLinks(html)) {

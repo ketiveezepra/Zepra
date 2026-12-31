@@ -45,6 +45,9 @@ struct PageRequest {
     std::string destination;
     std::string mode = "cors";   ///< cors, no-cors or same-origin
     std::string credentials = "same-origin";   ///< omit, same-origin or include
+    /// The document's address when it asked, for the Referer: pushState() may
+    /// have changed it since. "" or one of another origin: the address it has now.
+    std::string askedFrom = {};
 };
 
 /// What the page gets. With an `error` (no response, or a refused one) or as

@@ -33,6 +33,9 @@ ZoneOffset zoneOffsetAt(const std::string& zone, double epochMs);
 std::string hostTimeZone();
 /// The zone identifiers of the tz database, sorted; just "UTC" without one
 std::vector<std::string> timeZoneNames();
+/// Reads the whole tz database and the host's zone now. Afterwards the zones
+/// it has need no file again: for a process that may not open any.
+void preloadTimeZones();
 
 // ---- formatting ----------------------------------------------------------------------
 

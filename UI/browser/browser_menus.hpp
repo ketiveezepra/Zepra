@@ -319,6 +319,15 @@ static bool overAddressPill(float x, float y) {
 
 // -- Opening ----------------------------------------------------------------------
 
+/// The menu of a page in a process of its own: what is under the pointer only that one knows
+static void openRemotePageMenu(float x, float y) {
+    g_contextMenu.clear();
+    g_contextMenu.add("Back", [] { goBack(); }, canGoBack(), shortcutKeysFor("page.back"));
+    g_contextMenu.add("Forward", [] { goForward(); }, canGoForward(), shortcutKeysFor("page.forward"));
+    g_contextMenu.add("Reload", [] { reload(false); }, true, shortcutKeysFor("page.reload"));
+    showMenu(MenuKind::Page, x, y);
+}
+
 /// The right button went down at (x, y). Shift keeps the browser's menu even
 /// when the page cancels contextmenu.
 static void openContextMenuAt(float x, float y, bool shift) {
@@ -351,6 +360,10 @@ static void openContextMenuAt(float x, float y, bool shift) {
     }
     if (x < getSidebarOffset()) return;
     if (g_devTools.contains(x, y)) return;
+    if (remotePress(x, y, NXRender::MouseButton::Right, g_mouseModifiers)) {
+        openRemotePageMenu(x, y);
+        return;
+    }
 
 #ifdef USE_WEBCORE
     // The page first: mousedown (button 2) and a contextmenu it may cancel
@@ -379,6 +392,10 @@ static bool openContextMenuAtFocus() {
         return true;
     }
     float x = getSidebarOffset() + 24, y = chromeBottom() + 24;
+    if (frontPageIsElsewhere()) {
+        openRemotePageMenu(x, y);
+        return true;
+    }
     PageScope page(focusedPageId());
     if (!page) return false;
     if (g_focusedBox) {
@@ -467,6 +484,7 @@ static void middleButtonDown(float x, float y) {
     }
     g_middlePress.tabId = tabOutsideStripAt(x, y);
     if (g_middlePress.tabId || tabOverviewOpen()) return;
+    if (remotePress(x, y, NXRender::MouseButton::Middle, g_mouseModifiers)) return;
 #ifdef USE_WEBCORE
     if (!g_devTools.contains(x, y)) {
         std::string link = linkUnderPointer(x, y, &g_middlePress.initiator);
@@ -491,6 +509,7 @@ static void middleButtonUp(float x, float y) {
         if (bookmarkChipAt(x, y) == press.chip) openBackgroundTab(press.chip);
         return;
     }
+    if (remoteRelease(x, y, NXRender::MouseButton::Middle, g_mouseModifiers)) return;
 #ifdef USE_WEBCORE
     if (y < chromeBottom() || g_devTools.contains(x, y) || tabOverviewOpen()) return;
     {

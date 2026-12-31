@@ -13,6 +13,7 @@ set(NXRENDER_SOURCES
     nxgfx/text.cpp
     nxgfx/text/text_shaper.cpp
     nxgfx/text/font_fallback.cpp
+    nxgfx/text/font_files.cpp
     nxgfx/text/glyph_cache.cpp
     nxgfx/math/matrix.cpp
     nxgfx/math/quaternion.cpp
@@ -276,6 +277,7 @@ if(UNIX AND NOT APPLE)
         platform/linux_x11.cpp
         platform/linux_wayland.cpp
         # Direct system calls belong in the OS layer (tools/neolyx/check_os_isolation.sh)
+        ../platform/src/os/linux/files/mapped_file.cpp
         ../platform/src/os/linux/offscreen/linux_offscreen.cpp
         ../platform/src/os/linux/offscreen/linux_offscreen_platform.cpp
     )

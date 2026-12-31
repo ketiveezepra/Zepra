@@ -74,6 +74,7 @@ static void toggleTabMuted(int tabId) { setTabMuted(tabId, !tabMuted(tabId)); }
 /// without a click now. A click on the page around a frame counts for it when
 /// that page lets it (a poster that makes way for the player's frame).
 static bool pageMayPlaySound(int pageId, const std::string& pageUrl) {
+    if (inPageProcess()) return ToBrowser::mayPlaySound() || ZepraBrowser::UA::hasBeenActive(pageId);
     const std::string site = siteOfUrl(pageUrl);
     const bool siteAllowed =
         !site.empty() && g_sitePermissions.get(site, UD::SitePermission::Autoplay) == UD::PermissionSetting::Allow;
@@ -102,11 +103,12 @@ static void pipOpeningSize(Zepra::WebCore::MediaRegistry* media, Zepra::WebCore:
 static void installPageMedia(ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId) {
     Zepra::WebCore::MediaRegistry* media = scripts.media();
     if (!media) return;
-    media->setTabMuted(tabMuted(tabId));
+    media->setTabMuted(inPageProcess() || tabMuted(tabId));   // (a page process has no sound yet)
     media->setAudiblePlaybackPolicy([pageId, pageUrl] { return pageMayPlaySound(pageId, pageUrl); });
     media->setPipHandler([tabId, pageId, media](Zepra::WebCore::DOMElement* el, bool enter) {
         using Answer = Zepra::WebCore::MediaRegistry::PipAnswer;
         using PipClose = ZepraBrowser::Media::Controls::PipClose;
+        if (inPageProcess()) return Answer{"NotAllowedError"};
         if (!enter) {
             g_mediaControls.closePip(el, PipClose::Keep);
             return Answer{};

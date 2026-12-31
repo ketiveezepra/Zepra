@@ -616,6 +616,7 @@ static void lockAccount() {
     g_selPressed = false;
     dropPagePress();
     g_accountSession->lock();
+    lockRemotePages();
     focusAccountField(AccountField::Unlock);
 }
 

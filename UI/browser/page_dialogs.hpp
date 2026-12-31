@@ -253,7 +253,8 @@ static void logToTab(int tabId, const std::string& level, const std::string& mes
         Zepra::WebCore::ConsoleMessage entry;
         entry.level = level;
         entry.text = message;
-        tab->logConsole(std::move(entry));
+        if (inPageProcess()) ToBrowser::console(entry);
+        else tab->logConsole(std::move(entry));
     }
 }
 
@@ -269,6 +270,10 @@ struct LeavingPages {
 
 static JD::Answer askUser(JD::Kind kind, int tabId, const std::string& pageUrl, Zepra::WebCore::DialogHistory* history,
                           const std::string& message, const std::string& defaultValue = {}) {
+    if (inPageProcess()) {
+        if (kind != JD::Kind::LeavePage) logToTab(tabId, "warning", "A dialog from this page was not shown: " + message);
+        return {};
+    }
     if (!tabInFront(tabId)) {
         logToTab(tabId, "warning", "A dialog from this tab was dismissed: the tab is in the background");
         return {};
@@ -302,6 +307,10 @@ static bool sitePopupsAllowed(const std::string& pageUrl) {
 static bool mayOpenPopup(int tabId, const std::string& pageUrl, int pageId) {
     if (tabId != frontTabId()) return false;
     if (!pageId) pageId = tabId;
+    if (inPageProcess()) {   // the browser decides, by what it saw itself
+        consumePageActivation(pageId);
+        return true;
+    }
     return consumePageActivation(pageId) || sitePopupsAllowed(pageId == tabId ? pageUrl : urlOfPage(tabId));
 }
 
@@ -403,6 +412,10 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
             return 0;
         }
         if (frameMayNotOpenTabs(pageId, request.url)) return 0;
+        if (inPageProcess()) {
+            logToTab(tabId, "warning", "window.open() cannot open a window for this page yet: " + request.url);
+            return 0;
+        }
         if (!mayOpenPopup(tabId, pageUrl, pageId)) {
             notePopupBlocked(tabId, request.url.empty() ? std::string(ZepraBrowser::UI::kStartPageUrl) : request.url);
             return 0;
@@ -486,6 +499,10 @@ static void askToDownload(DownloadRequest request) {
 
 /// A file that came for a frame: saved when the user clicked, else asked about first
 static void saveFrameDownload(int tabId, const std::string& pageUrl, Broker::DocumentAnswer& file, bool gesture) {
+    if (inPageProcess()) {
+        logToTab(tabId, "warning", "A file from a frame of this page cannot be saved yet: " + file.url.substr(0, 200));
+        return;
+    }
     if (!siteAllowsDownloads(pageUrl)) {
         showNotice("Download blocked: " + siteOfUrl(pageUrl) + " may not download files");
         return;
@@ -513,6 +530,10 @@ static bool saveLinkedFile(int pageId, int tabId, const std::string& url, const 
     namespace Sec = ZepraBrowser::Security;
     const std::string scheme = Sec::schemeOf(url);
     const bool inMemory = scheme == "blob" || scheme == "data";
+    if (inPageProcess()) {   // the browser saves what the server says is a file
+        if (inMemory) logToTab(tabId, "warning", "A file this page made cannot be saved yet: " + url.substr(0, 200));
+        return inMemory;
+    }
     const AskingPage asking = askingPage(pageId);
     // A file of another origin is gone to like any link: that site decides
     // with its Content-Disposition

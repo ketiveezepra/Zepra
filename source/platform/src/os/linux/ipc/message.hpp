@@ -37,14 +37,15 @@ constexpr uint64_t kFirstSequence = 1;
 enum class MessageType : uint16_t {
     // Browser to page
     Hello = 1, Lock, Commit, BodyChunk, Input, Resize, Visibility, SurfaceBuffer, FontData, ZoneData,
-    StorageChanged, FrameTree, PostedMessage, Find, Unload,
+    StorageChanged, FrameTree, PostedMessage, Find, Unload, FrameDone, Environment, ShowEntry, EditCommand,
     // Page to browser, not answered
     Ready = 40, FrameReady, Title, Cursor, Tint, ScrollState, UnhandledKey, InputAck, Console, FaviconBitmap,
     NavigateRequest, PopupRequest, FrameCreated, FrameGeometry, PostMessage, HistoryUpdate, StorageWrite,
-    AudioRequest,
+    AudioRequest, HistoryTraverse, CopyText, LoadState, DocumentGone,
     // Page to browser, answered with Reply
     Fetch = 80, FetchCancel, CookieGet, CookieSet, StorageSnapshot, IdbOp, FontQuery, ClipboardRead,
-    ClipboardWrite, Dialog, WebSocketOpen, EventSourceOpen, LockRequest,
+    ClipboardWrite, Dialog, WebSocketOpen, EventSourceOpen, LockRequest, BodyRead, UploadChunk, FrameDocument,
+    LocalDocument, StorageOp, DocumentPolicies,
     // Browser to page, the answer
     Reply = 110,
 };
