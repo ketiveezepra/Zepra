@@ -6,6 +6,7 @@
 
 #include <string>
 #include <functional>
+#include "session_store.hpp"
 
 namespace ZepraBrowser {
 namespace UI {
@@ -36,11 +37,13 @@ struct NothingFoundLayout {
     }
 };
 
-// PDF viewer HTML
+// PDF viewer HTML; the title and the text of the pages are plain text
 inline std::string getPdfViewerHTML(const std::string& title, int pageCount,
     std::function<std::string(int)> extractText)
 {
-    std::string html = "<html><head><title>" + title + "</title>";
+    using SessionStore::htmlEscape;
+    const std::string name = htmlEscape(title);
+    std::string html = "<html><head><title>" + name + "</title>";
     html += "<style>";
     html += "body { font-family: sans-serif; background: #f5f5f5; color: #333; padding: 20px; margin: 0; }";
     html += ".pdf-header { background: #2d2d2d; color: #fff; padding: 16px 24px; border-radius: 8px; margin-bottom: 20px; }";
@@ -51,7 +54,7 @@ inline std::string getPdfViewerHTML(const std::string& title, int pageCount,
     html += ".pdf-page pre { white-space: pre-wrap; word-wrap: break-word; font-family: sans-serif; font-size: 14px; line-height: 1.6; }";
     html += "</style></head><body>";
 
-    html += "<div class='pdf-header'><h1>" + title + "</h1>";
+    html += "<div class='pdf-header'><h1>" + name + "</h1>";
     html += "<p>" + std::to_string(pageCount) + " pages</p></div>";
 
     for (int i = 0; i < pageCount; i++) {
@@ -67,7 +70,7 @@ inline std::string getPdfViewerHTML(const std::string& title, int pageCount,
 
         html += "<div class='pdf-page'><h2>Page " + std::to_string(i + 1) + "</h2>";
         if (!pageText.empty())
-            html += "<pre>" + pageText + "</pre>";
+            html += "<pre>" + htmlEscape(pageText) + "</pre>";
         else
             html += "<p style='color:#999;font-style:italic;'>Text extraction not available for this page (embedded fonts)</p>";
         html += "</div>";
@@ -77,11 +80,12 @@ inline std::string getPdfViewerHTML(const std::string& title, int pageCount,
     return html;
 }
 
-// Image viewer HTML wrapper
+// Image viewer HTML wrapper; the title and the address are plain text
 inline std::string getImageViewerHTML(const std::string& title, const std::string& imageUrl) {
-    return "<html><head><title>" + title + "</title></head>"
+    using SessionStore::htmlEscape;
+    return "<html><head><title>" + htmlEscape(title) + "</title></head>"
         "<body style='margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#1a1a1a;'>"
-        "<img src='" + imageUrl + "' style='max-width:90vw;max-height:90vh;object-fit:contain;' /></body></html>";
+        "<img src='" + htmlEscape(imageUrl) + "' style='max-width:90vw;max-height:90vh;object-fit:contain;' /></body></html>";
 }
 
 } // namespace UI

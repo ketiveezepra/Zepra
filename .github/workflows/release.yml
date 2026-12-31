@@ -44,8 +44,8 @@ jobs:
         run: |
           sudo apt-get update -y
           grep -v '^#' installer/linux/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends
-          # For the offscreen drawing tests, which fail without them (as in ci.yml)
-          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core
+          # For the tests that draw offscreen or run the browser, which fail without them (as in ci.yml)
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core libxtst6
 
       - name: Configure
         run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON

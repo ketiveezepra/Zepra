@@ -131,22 +131,34 @@ bool selfMatches(const Security::Origin& target, const Security::Origin& self) {
 
 }  // namespace
 
+size_t memoryOf(const ContentPolicies& policies) {
+    size_t bytes = 0;
+    for (const ContentPolicy& policy : policies) {
+        bytes += sizeof(policy) + (policy.sandbox ? policy.sandbox->size() : 0);
+        for (const auto* sources : {&policy.frameAncestors, &policy.frameSources}) {
+            if (!*sources) continue;
+            for (const std::string& source : **sources) bytes += sizeof(source) + source.size();
+        }
+    }
+    return bytes;
+}
+
 ContentPolicy parsePolicy(const std::string& text) {
     ContentPolicy policy;
-    std::vector<std::string> seen;
     std::optional<ContentPolicy::Sources> frameSrc, childSrc, defaultSrc;
     for (const std::string& directive : split(text, ';')) {
         std::vector<std::string> parts = words(directive);
         if (parts.empty()) continue;
         const std::string name = lowered(parts.front());
-        if (std::find(seen.begin(), seen.end(), name) != seen.end()) continue;
-        seen.push_back(name);
         parts.erase(parts.begin());
-        if (name == "frame-ancestors") policy.frameAncestors = std::move(parts);
-        else if (name == "frame-src") frameSrc = std::move(parts);
-        else if (name == "child-src") childSrc = std::move(parts);
-        else if (name == "default-src") defaultSrc = std::move(parts);
-        else if (name == "sandbox") {
+        const auto first = [&parts](std::optional<ContentPolicy::Sources>& sources) {
+            if (!sources) sources = std::move(parts);
+        };
+        if (name == "frame-ancestors") first(policy.frameAncestors);
+        else if (name == "frame-src") first(frameSrc);
+        else if (name == "child-src") first(childSrc);
+        else if (name == "default-src") first(defaultSrc);
+        else if (name == "sandbox" && !policy.sandbox) {
             std::string tokens;
             for (const std::string& token : parts) tokens += (tokens.empty() ? "" : " ") + token;
             policy.sandbox = tokens;

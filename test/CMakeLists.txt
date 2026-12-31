@@ -183,6 +183,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(offscreen_gl_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
     add_test(NAME OffscreenGlTests COMMAND offscreen_gl_tests)
     set_tests_properties(OffscreenGlTests PROPERTIES TIMEOUT 300)
+
+    # The main loop with a platform of the test's own
+    add_executable(nxrender_loop_tests nxrender_loop_tests.cpp)
+    target_include_directories(nxrender_loop_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(nxrender_loop_tests nxrender GTest::gtest GTest::gtest_main Freetype::Freetype z GL X11 pthread
+                          ${CMAKE_DL_LIBS})
+    add_test(NAME NxRenderLoopTests COMMAND nxrender_loop_tests)
+    set_tests_properties(NxRenderLoopTests PROPERTIES TIMEOUT 60)
 endif()
 
 # The text field of the sign-in dialogs: editing keys, selection, copy and paste
@@ -689,6 +697,11 @@ if(TARGET webcore)
         target_include_directories(page_fonts_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration ${ZEPRA_TEXT_INCLUDE_DIRS})
         target_link_libraries(page_fonts_tests webcore ${ZEPRA_TEXT_LINK_LIBRARIES} GTest::gtest GTest::gtest_main pthread)
         add_test(NAME PageFontsTests COMMAND page_fonts_tests)
+        # Fonts and time zones a page process loads before its sandbox
+        add_executable(font_files_tests font_files_tests.cpp)
+        target_include_directories(font_files_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration ${ZEPRA_TEXT_INCLUDE_DIRS})
+        target_link_libraries(font_files_tests webcore ${ZEPRA_TEXT_LINK_LIBRARIES} GTest::gtest GTest::gtest_main pthread)
+        add_test(NAME FontFilesTests COMMAND font_files_tests)
     endif()
     # The DevTools Network panel: filter terms, Headers, Response lines, Timings, text bodies kept
     add_executable(devtools_network_tests devtools_network_tests.cpp
@@ -876,11 +889,15 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endforeach()
     # Web security rules in the real browser against local servers (also needs python3)
-    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents storage tab_sandbox body_limit)
+    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents storage tab_sandbox viewers body_limit)
         add_test(NAME BrowserSecurity.${rule}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
     endforeach()
+    # Pages in processes of their own (ZEPRA_SITE_ISOLATION=1; skipped where there are none)
+    add_test(NAME BrowserSecurity.isolation
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/isolation_test.py $<TARGET_FILE:zepra_browser>)
+    set_tests_properties(BrowserSecurity.isolation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK xvfb_harness)
     # Where the real browser puts boxes that only it builds
     foreach(page form_controls style_reads)
         add_test(NAME BrowserLayout.${page}
@@ -1082,6 +1099,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME IpcTests COMMAND ipc_tests)
     set_tests_properties(IpcTests PROPERTIES TIMEOUT 300)
 
+    # What those messages say
+    add_executable(page_messages_tests page_messages_tests.cpp
+                   ${PROJECT_SOURCE_DIR}/source/page_process/page_messages.cpp
+                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/message.cpp)
+    target_include_directories(page_messages_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/page_process
+                               ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc)
+    target_link_libraries(page_messages_tests GTest::gtest GTest::gtest_main pthread)
+    add_test(NAME PageMessagesTests COMMAND page_messages_tests)
+
     # The page process sandbox: every refused operation is tried in a real child
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         add_executable(page_process_sandbox_tests page_process_sandbox_tests.cpp ${ZEPRA_IPC_SOURCES}
@@ -1109,5 +1135,83 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(offscreen_sandbox_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
         add_test(NAME OffscreenSandboxTests COMMAND offscreen_sandbox_tests)
         set_tests_properties(OffscreenSandboxTests PROPERTIES TIMEOUT 300)
+
+        # The page's side of the pipes, and the start of a page process
+        if(TARGET webcore AND USE_NXRENDER)
+            add_executable(page_client_tests page_client_tests.cpp ${ZEPRA_IPC_SOURCES}
+                           ${PROJECT_SOURCE_DIR}/source/page_process/page_messages.cpp
+                           ${PROJECT_SOURCE_DIR}/source/page_process/page_client.cpp
+                           ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_process/page_platform.cpp
+                           ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_process/page_start.cpp
+                           ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/page_process_sandbox.cpp
+                           ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/syscall_filter.cpp
+                           ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/landlock.cpp
+                           ${PROJECT_SOURCE_DIR}/source/integration/frame_policy.cpp
+                           ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp
+                           ${PROJECT_SOURCE_DIR}/source/integration/media_environment.cpp)
+            target_include_directories(page_client_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/page_process
+                                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc
+                                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_process
+                                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox
+                                       ${PROJECT_SOURCE_DIR}/source/integration ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
+                                       ${ZEPRA_TEXT_INCLUDE_DIRS})
+            target_compile_options(page_client_tests PRIVATE -fno-sanitize=vptr)   # as above
+            target_link_libraries(page_client_tests webcore networking nxrender ${ZEPRA_TEXT_LINK_LIBRARIES} GTest::gtest
+                                  Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
+            add_test(NAME PageClientTests COMMAND page_client_tests)
+            set_tests_properties(PageClientTests PROPERTIES TIMEOUT 300)
+        endif()
+    endif()
+endif()
+
+# The browser's side of a page process: a hostile one, played by the test on
+# the other ends of the pipes (Linux on x86-64, as the page process itself)
+if(TARGET page_services_for_tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_executable(remote_page_tests remote_page_tests.cpp ${ZEPRA_IPC_SOURCES}
+                   ${PROJECT_SOURCE_DIR}/source/page_process/page_messages.cpp
+                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_host/page_ends.cpp
+                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/page_process_sandbox.cpp
+                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/syscall_filter.cpp
+                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/landlock.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/fetch_pool.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/frame_policy.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/page_address.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/page_calls.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/page_connection.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/page_io.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/page_picture.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/remote_page.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/remote_page_news.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/user_activation.cpp)
+    target_compile_definitions(remote_page_tests PRIVATE ZEPRA_PAGE_PROCESS)
+    target_include_directories(remote_page_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/page_process
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
+                               ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc
+                               ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_host
+                               ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox)
+    target_link_libraries(remote_page_tests page_services_for_tests GTest::gtest GTest::gtest_main pthread)
+    add_test(NAME RemotePageTests COMMAND remote_page_tests)
+    set_tests_properties(RemotePageTests PROPERTIES TIMEOUT 300)
+
+    # The same with the real program as the page process, over a site in memory
+    if(TARGET zepra_browser AND USE_NXRENDER)
+        get_target_property(ZEPRA_REMOTE_PAGE_SOURCES remote_page_tests SOURCES)
+        list(REMOVE_ITEM ZEPRA_REMOTE_PAGE_SOURCES remote_page_tests.cpp)
+        add_executable(page_process_child_tests page_process_child_tests.cpp ${ZEPRA_REMOTE_PAGE_SOURCES}
+                       ${PROJECT_SOURCE_DIR}/source/integration/broker/net_broker.cpp
+                       ${PROJECT_SOURCE_DIR}/source/integration/broker/document_broker.cpp
+                       ${PROJECT_SOURCE_DIR}/source/integration/broker/response_filter.cpp)
+        target_compile_definitions(page_process_child_tests PRIVATE ZEPRA_PAGE_PROCESS
+                                   ZEPRA_BROWSER_PROGRAM="$<TARGET_FILE:zepra_browser>"
+                                   ZEPRA_TEST_FOLDER="${CMAKE_CURRENT_SOURCE_DIR}")
+        get_target_property(ZEPRA_REMOTE_PAGE_FOLDERS remote_page_tests INCLUDE_DIRECTORIES)
+        target_include_directories(page_process_child_tests PRIVATE ${ZEPRA_REMOTE_PAGE_FOLDERS})
+        target_link_libraries(page_process_child_tests page_services_for_tests GTest::gtest GTest::gtest_main z pthread)
+        # The program's build is not this one's: the test says the program's
+        target_link_options(page_process_child_tests PRIVATE LINKER:--wrap=_ZN5Zepra11PageProcess7buildIdB5cxx11Ev)
+        add_dependencies(page_process_child_tests zepra_browser)
+        add_test(NAME PageProcessChildTests COMMAND page_process_child_tests)
+        set_tests_properties(PageProcessChildTests PROPERTIES TIMEOUT 300)
     endif()
 endif()

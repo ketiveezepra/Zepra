@@ -35,7 +35,7 @@ jobs:
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libwebp-dev \
             libssl-dev libcurl4-openssl-dev zlib1g-dev \
             libsdl2-dev libjson-c-dev \
-            libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core
+            libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core libxtst6
 
       - name: Configure
         run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON
@@ -51,6 +51,12 @@ jobs:
       # (installed above; with CI set the tests fail where these are missing)
       - name: Offscreen drawing tests
         run: ctest --test-dir build/test -R "OffscreenGlTests|OffscreenSandboxTests" --output-on-failure
+
+      # Pages in processes of their own (ZEPRA_SITE_ISOLATION=1): the sandbox, the pipes
+      # and their messages, both sides of them, and the real browser on Xvfb
+      # (with CI set the last one fails where it would be skipped, without Xvfb or libXtst)
+      - name: Page process tests
+        run: ctest --test-dir build/test -R "PageProcessSandboxTests|IpcTests|PageMessagesTests|FontFilesTests|NxRenderLoopTests|PageClientTests|RemotePageTests|PageProcessChildTests|BrowserSecurity.isolation" --output-on-failure
 
       # Plays through the null device: no sound hardware on the runner
       - name: NXAudio tests
@@ -204,6 +210,7 @@ jobs:
           cmake --build build --parallel $(nproc) -- -k 0
           nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests
           security_policy_test net_broker_tests stream_broker_tests storage_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests
+          page_messages_tests page_client_tests remote_page_tests font_files_tests nxrender_loop_tests
           webcore_dom_bindings_tests webcore_frames_tests webcore_worker_tests webcore_layout_tests webcore_user_input_tests
           webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
@@ -224,6 +231,7 @@ jobs:
           cd build/bin
           for t in nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests \
                    security_policy_test net_broker_tests stream_broker_tests storage_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests \
+                   page_messages_tests remote_page_tests font_files_tests nxrender_loop_tests \
                    webcore_dom_bindings_tests webcore_frames_tests webcore_worker_tests webcore_layout_tests webcore_user_input_tests \
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \
@@ -236,6 +244,9 @@ jobs:
             timeout 900 ./$t
             echo "::endgroup::"
           done
+          # PageStart runs the libraries in the sandbox, which refuses the pipe that UBSan's
+          # vptr check makes, and that ends the process (the job above runs PageStart)
+          timeout 900 ./page_client_tests --gtest_filter=-PageStart.*
           # Throughput thresholds are for optimized builds; everything else runs
           timeout 900 ./zeprascript-unit-tests \
             --gtest_filter=-SandboxLoadTests.CheckLimitsOverhead:SandboxLoadTests.IsolatedGlobalLookupSpeed:VMStress.StackThroughput

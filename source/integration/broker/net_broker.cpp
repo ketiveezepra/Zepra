@@ -267,7 +267,8 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
     const bool noCors = request.mode == "no-cors";
     const bool include = request.credentials == "include";
     const std::string rulesUrl = record.rulesUrl();
-    const std::string initiator = record.initiatorUrl();
+    std::string initiator = record.initiatorUrl();
+    if (Sec::isHttpScheme(initiator) && Sec::sameOrigin(initiator, request.askedFrom)) initiator = request.askedFrom;
     const std::string ownOrigin = record.requestOrigin();
 
     std::string url = Sec::resolveUrl(rulesUrl, request.url);

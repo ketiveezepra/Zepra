@@ -37,6 +37,9 @@ struct ContentPolicy {
 /// Every policy of a page: each of them has to allow what the page does
 using ContentPolicies = std::vector<ContentPolicy>;
 
+/// About how many bytes of memory they take: many times their text, when that is many short sources
+size_t memoryOf(const ContentPolicies& policies);
+
 /// One policy ("frame-src 'self'; sandbox"). Of a directive given twice the
 /// first counts.
 ContentPolicy parsePolicy(const std::string& text);

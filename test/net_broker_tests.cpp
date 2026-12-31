@@ -362,6 +362,17 @@ TEST_F(NetBrokerTest, SameOriginAnswer) {
     EXPECT_FALSE(has(sent[0].headers, "Origin"));
 }
 
+TEST_F(NetBrokerTest, TheRefererIsTheAddressItAskedFrom) {
+    PageRequest request;
+    request.url = "https://a.test/x";
+    for (const auto& [from, referer] : {std::pair<std::string, std::string>{"https://a.test/before", "https://a.test/before"},
+                                        {"https://b.test/other", kPage}, {"http://a.test/", kPage}, {"nonsense", kPage}}) {
+        request.askedFrom = from;
+        broker.fetch(site(), request);
+        EXPECT_EQ(header(sent.back().headers, "Referer"), referer) << from;
+    }
+}
+
 TEST_F(NetBrokerTest, ASiteReachesNoLocalOrBrowserUrl) {
     const FrameToken token = site();
     for (const char* url : {"file:///etc/passwd", "FILE:///etc/passwd", " file:///etc/passwd", "fi\nle:///etc/passwd",

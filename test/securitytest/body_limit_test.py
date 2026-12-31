@@ -12,9 +12,11 @@ import gzip
 import http.server
 import io
 import json
+import platform
 import shutil
 import sys
 import threading
+import time
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from harness import Checks, Display, browse, html
@@ -37,7 +39,7 @@ def bomb():
 
 class Server:
     def __init__(self):
-        self.sent, self.ranges, self.posted = {}, [], []
+        self.sent, self.ranges, self.posted, self.closed = {}, [], [], []
         self.pages, self.bomb = {}, bomb()
         outer = self
 
@@ -60,6 +62,7 @@ class Server:
                     self.close_connection = True
 
             def do_POST(self):
+                outer.left = time.time()   # (by what the page after it says)
                 outer.posted.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 self.head(Content_Length=0)
 
@@ -72,6 +75,18 @@ class Server:
                     self.close_connection = True
                     self.head(Content_Type="text/html" if "page" in self.path else "text/plain", Connection="close")
                     self.stream(ENOUGH)
+                elif self.path == "/silent":
+                    self.head(Content_Type="text/plain", Content_Length=100)
+                    self.wfile.write(b"a few")
+                    self.connection.settimeout(20)
+                    try:
+                        self.connection.recv(1)
+                    except TimeoutError:
+                        return
+                    except OSError:
+                        pass
+                    outer.closed.append(time.time())
+                    self.close_connection = True
                 elif self.path == "/announced":
                     self.head(Content_Type="text/plain", Content_Length=5000 * MB)
                     self.stream(ENOUGH)
@@ -152,13 +167,38 @@ def download(display, checks):
     checks.equal("... and not read twice", server.sent.get("/file", 0) < 64 * MB, True)
 
 
+def isolated(display, checks):
+    """A page in a process of its own: the browser stops what that page does not want any more"""
+    if not sys.platform.startswith("linux") or platform.machine() != "x86_64":
+        return
+    server = Server()
+    server.pages["/"] = """<script>
+        fetch('/silent').then(function (r) { return r.text(); }).catch(function () {});
+        setTimeout(function () { location = location.href.replace('127.0.0.1', 'localhost') + 'next'; }, 1500);
+    </script>"""
+    server.pages["/next"] = "<script>fetch('/end', {method: 'POST', body: '{}'});</script>"
+    log = browse(BROWSER, display, server.site + "/", lambda: server.closed and server.posted, timeout=12,
+                 env={"ZEPRA_SITE_ISOLATION": "1"})
+    checks.equal("the next page is shown", len(server.posted) or log[-2000:], 1)
+    checks.equal("... and the request of the page before is closed, though the server says nothing",
+                 bool(server.closed) and abs(server.closed[0] - server.left) < 3, True)
+    server = Server()
+    server.pages["/"] = """<script>
+        fetch('/endless').then(function (r) { return r.text(); }).then(function () { return 'all'; }, function (e) { return e.name; })
+            .then(function (got) { fetch('/end', {method: 'POST', body: JSON.stringify(got)}); });
+    </script>"""
+    browse(BROWSER, display, server.site + "/", lambda: server.posted, timeout=40, env={"ZEPRA_SITE_ISOLATION": "1"})
+    checks.equal("a page process gets no endless response", server.posted, ["TypeError"])
+    checks.equal("... which is cut off", 0 < server.sent.get("/endless", 0) < LIMIT + 64 * MB, True)
+
+
 def main():
     if not shutil.which("Xvfb"):
         print("Xvfb is not installed: skipped")
         return 77
     checks = Checks()
     with Display() as display:
-        for walk in (requests, navigation, download):
+        for walk in (requests, navigation, download, isolated):
             if len(sys.argv) < 3 or walk.__name__ in sys.argv[2:]:
                 walk(display, checks)
     return 1 if checks.failed else 0

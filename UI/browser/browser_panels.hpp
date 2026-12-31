@@ -397,6 +397,7 @@ static std::string timeOfDay(std::time_t t) {
 static bool g_sessionHistoryNavigation = false;   // onNavigate is going back or forward
 static int g_sessionHistorySteps = 0;             // how many pages that is; 0: a reload
 static bool g_navigationReplaces = false;         // the navigation takes the entry of the page shown (location.replace)
+static bool g_navigationByUser = false;           // a click or key in a page process led to it (which used the activation up)
 
 // The steps the shown page and its frames made come first (Tab::joint,
 // page_history.hpp): the page stays for those
@@ -420,7 +421,7 @@ static bool showsPreviousPage(const Tab& tab) { return tab.isLoading || tab.park
 
 /// The URL of the page that is in a background tab
 static const std::string& shownUrl(const Tab& tab) {
-    return showsPreviousPage(tab) && tab.document && !tab.previousUrl.empty() ? tab.previousUrl : tab.url;
+    return showsPreviousPage(tab) && tabHasPage(tab) && !tab.previousUrl.empty() ? tab.previousUrl : tab.url;
 }
 
 /// The address of the page in the tab changed, not its document

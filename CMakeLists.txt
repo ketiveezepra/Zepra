@@ -517,6 +517,40 @@ endif()
 
 # Link libraries based on build mode
 if(USE_NXRENDER)
+    # The process of one page (--page-process), where there is a sandbox for it
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set(ZEPRA_LINUX ${CMAKE_SOURCE_DIR}/source/platform/src/os/linux)
+        target_sources(${EXECUTABLE_NAME} PRIVATE
+            source/integration/remote_page.cpp
+            source/integration/remote_page_news.cpp
+            source/integration/page_address.cpp
+            source/integration/page_calls.cpp
+            source/integration/page_connection.cpp
+            source/integration/page_io.cpp
+            source/integration/page_picture.cpp
+            source/page_process/page_messages.cpp
+            source/page_process/page_client.cpp
+            ${ZEPRA_LINUX}/page_host/page_ends.cpp
+            ${ZEPRA_LINUX}/page_process/page_platform.cpp
+            ${ZEPRA_LINUX}/page_process/page_start.cpp
+            ${ZEPRA_LINUX}/ipc/message.cpp
+            ${ZEPRA_LINUX}/ipc/channel.cpp
+            ${ZEPRA_LINUX}/ipc/rpc.cpp
+            ${ZEPRA_LINUX}/ipc/shared_memory.cpp
+            ${ZEPRA_LINUX}/ipc/process_launcher.cpp
+            ${ZEPRA_LINUX}/page_sandbox/page_process_sandbox.cpp
+            ${ZEPRA_LINUX}/page_sandbox/syscall_filter.cpp
+            ${ZEPRA_LINUX}/page_sandbox/landlock.cpp)
+        target_include_directories(${EXECUTABLE_NAME} PRIVATE ${ZEPRA_LINUX}/page_host
+            ${ZEPRA_LINUX}/page_process ${ZEPRA_LINUX}/page_sandbox)
+        target_compile_definitions(${EXECUTABLE_NAME} PRIVATE ZEPRA_PAGE_PROCESS)
+    else()
+        target_sources(${EXECUTABLE_NAME} PRIVATE source/integration/remote_page_stub.cpp)
+    endif()
+    # (remote_page.hpp is the same everywhere, and so are the messages it names)
+    target_include_directories(${EXECUTABLE_NAME} PRIVATE source/page_process
+        ${CMAKE_SOURCE_DIR}/source/platform/src/os/linux/ipc)
+
     # NXRENDER mode - link nxrender + platform-specific graphics
 
     # Common libraries for all platforms

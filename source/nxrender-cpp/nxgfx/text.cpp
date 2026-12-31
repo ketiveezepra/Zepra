@@ -6,6 +6,7 @@
  */
 
 #include "nxgfx/text.h"
+#include "nxgfx/text/font_files.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <unordered_map>
@@ -63,7 +64,7 @@ struct TextRenderer::Impl {
         };
         
         for (int i = 0; defaultFonts[i]; i++) {
-            if (FT_New_Face(library, defaultFonts[i], 0, &face) == 0) {
+            if (newFontFace(library, defaultFonts[i], 0, &face) == 0) {
                 FT_Set_Pixel_Sizes(face, 0, 14);
                 return true;
             }
@@ -145,7 +146,7 @@ bool TextRenderer::loadFont(const std::string& path, const std::string& name) {
     if (!impl_->library) return false;
     
     FT_Face newFace;
-    if (FT_New_Face(impl_->library, path.c_str(), 0, &newFace) != 0) {
+    if (newFontFace(impl_->library, path, 0, &newFace) != 0) {
         return false;
     }
     

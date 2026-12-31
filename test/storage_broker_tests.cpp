@@ -11,6 +11,7 @@
 
 #include "broker/storage_broker.hpp"
 #include "broker/storage_key.hpp"
+#include "page_memory.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -366,6 +367,56 @@ TEST_F(StorageBrokerTest, AddressesCountInWhatWaits) {
     for (const StorageChange& change : changes) bytes += change.url.capacity();   // (what it takes, not what it shows)
     EXPECT_EQ(changes.size(), 50u);
     EXPECT_LE(bytes, 10000u);
+}
+
+// ---------------------------------------------------------------------------
+// Documents in page processes: what waits is counted
+// ---------------------------------------------------------------------------
+
+using ZepraBrowser::PageMemory;
+
+TEST_F(StorageBrokerTest, WhatWaitsForManyIsThereOnce) {
+    const auto memory = std::make_shared<PageMemory>(100'000'000);
+    const auto open = [&](const std::string& url) { return broker->hostOf(commit(url), memory); };
+    const auto writer = open("https://a.test/" + std::string(30'000, 'x'));
+    std::vector<std::shared_ptr<WebStorageHost>> others;
+    for (int i = 0; i < 200; ++i) others.push_back(open("https://a.test/2"));
+    for (int i = 0; i < 10; ++i) writer->set(kLocal, std::string(10'000, 'k'), std::string(10'000, static_cast<char>('a' + i)));
+    EXPECT_GE(memory->used(), 10 * 50'000u);
+    EXPECT_LE(memory->used(), 10 * 61'000u);
+    for (const auto& other : others) {
+        const std::vector<StorageChange> changes = other->takeChanges();
+        ASSERT_EQ(changes.size(), 10u);
+        EXPECT_EQ(changes[9].key, std::string(10'000, 'k'));
+        EXPECT_EQ(*changes[9].newValue, std::string(10'000, 'j'));
+        EXPECT_EQ(changes[9].url.size(), 30'015u);
+    }
+    EXPECT_EQ(memory->used(), 0u);
+}
+
+TEST_F(StorageBrokerTest, WithoutRoomTheOthersAreNotTold) {
+    const auto memory = std::make_shared<PageMemory>(10'000);
+    const auto writer = broker->hostOf(commit("https://a.test/1"), memory);
+    const auto other = broker->hostOf(commit("https://a.test/2"), memory);
+    for (int i = 0; i < 50; ++i) EXPECT_TRUE(writer->set(kLocal, "k" + std::to_string(i), std::string(3000, 'v')));
+    EXPECT_LE(memory->used(), 10'000u);
+    writer->remove(kLocal, "k0");
+    EXPECT_EQ(writer->length(kLocal), 49u) << "it is done all the same";
+    EXPECT_EQ(other->takeChanges().size(), 3u);
+    EXPECT_EQ(memory->used(), 0u);
+    writer->set(kLocal, "k", "v");
+    EXPECT_EQ(told(*other), "local k: - > v @ https://a.test/1");
+}
+
+TEST_F(StorageBrokerTest, OnlySoManyChangesWaitForAPageProcess) {
+    limit({.waitingChanges = 4});
+    const auto memory = std::make_shared<PageMemory>(1'000'000);
+    const auto writer = open("https://a.test/1"), plain = open("https://a.test/2");
+    const auto counted = broker->hostOf(commit("https://a.test/3"), memory);
+    for (int i = 0; i < 10; ++i) writer->set(kLocal, std::to_string(i), "v");
+    writer->set(kLocal, "2", "w");   // (the change before it is lost already)
+    EXPECT_EQ(plain->takeChanges().size(), 10u);
+    EXPECT_EQ(told(*counted), "local 7: - > v; local 8: - > v; local 9: - > v; local 2: v > w");
 }
 
 // ---------------------------------------------------------------------------

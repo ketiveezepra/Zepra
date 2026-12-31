@@ -40,6 +40,7 @@
 
 #include "rendering/font_manager.hpp"
 #include "nxgfx/font_variations_freetype.h"
+#include "nxgfx/text/font_files.h"
 
 #ifdef __APPLE__
 #  ifndef GL_SILENCE_DEPRECATION
@@ -89,7 +90,7 @@ public:
             return false;
         }
         
-        if (FT_New_Face(ft_, path.c_str(), 0, &face_)) {
+        if (NXRender::newFontFace(ft_, path, 0, &face_)) {
             std::cerr << "[NxFont] Failed to load font: " << path << "\n";
             FT_Done_FreeType(ft_);
             ft_ = nullptr;
@@ -627,7 +628,7 @@ private:
             for (int i = 0; kFallbacks[i]; i++) {
                 if (path_ == kFallbacks[i] || !fallbackPaths_.insert(std::string(kFallbacks[i]) + "#0").second) continue;
                 FT_Face face = nullptr;
-                if (FT_New_Face(ft_, kFallbacks[i], 0, &face) == 0) {
+                if (NXRender::newFontFace(ft_, kFallbacks[i], 0, &face) == 0) {
                     FT_Set_Pixel_Sizes(face, 0, size_);
                     fallbacks_.push_back(face);
                 }
@@ -666,7 +667,7 @@ private:
             const std::string path = reinterpret_cast<const char*>(file);
             if (path != path_ && fallbackPaths_.insert(path + "#" + std::to_string(index)).second) {
                 FT_Face face = nullptr;
-                if (FT_New_Face(ft_, path.c_str(), index, &face) == 0) {
+                if (NXRender::newFontFace(ft_, path, index, &face) == 0) {
                     if (FT_IS_SCALABLE(face)) FT_Set_Pixel_Sizes(face, 0, size_);
                     else if (face->num_fixed_sizes > 0) FT_Select_Size(face, 0);
                     fallbacks_.push_back(face);
@@ -737,7 +738,7 @@ private:
         };
         for (int i = 0; kEmojiFonts[i]; i++) {
             FT_Face face = nullptr;
-            if (FT_New_Face(ft_, kEmojiFonts[i], 0, &face) != 0) continue;
+            if (NXRender::newFontFace(ft_, kEmojiFonts[i], 0, &face) != 0) continue;
             if (FT_HAS_FIXED_SIZES(face) && !FT_IS_SCALABLE(face)) {
                 // Bitmap strikes: the one closest above the text size
                 int best = 0;
@@ -1273,5 +1274,26 @@ private:
     std::unordered_map<std::string, std::weak_ptr<Font>> faces_;
     uint64_t webFontGeneration_ = 0;
 };
+
+/// Makes every installed font usable without opening a file again: for a page
+/// process, before its sandbox and before anything else asks for a font
+inline void preloadFontFiles() {
+    std::vector<std::string> paths;
+#ifdef NXFONT_FONTCONFIG
+    // What fontconfigFaceWith() may be given; more than the registry scans
+    if (FcInit() == FcTrue) {
+        for (FcSetName name : {FcSetSystem, FcSetApplication}) {
+            const FcFontSet* set = FcConfigGetFonts(nullptr, name);
+            for (int i = 0; set && i < set->nfont; i++) {
+                FcChar8* file = nullptr;
+                if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) == FcResultMatch)
+                    paths.emplace_back(reinterpret_cast<const char*>(file));
+            }
+        }
+    }
+#endif
+    NXRender::mapFontFiles(paths);
+    Zepra::Fonts::FontManager::instance().initialize();   // maps what it scans
+}
 
 } // namespace nxfont

@@ -73,6 +73,9 @@
 
 // Forward declaration - implementation in zepra_browser.cpp
 extern int zepra_main(int argc, char* argv[]);
+#ifdef ZEPRA_PAGE_PROCESS
+[[noreturn]] extern void zepra_page_main();   // UI/browser/page_process.hpp
+#endif
 
 // glibc's malloc keeps freed memory as holes the browser never gets back: up to
 // 8 heaps per core, one per thread that allocates, and large blocks carved from
@@ -93,6 +96,10 @@ static void tuneAllocator() {
 
 int main(int argc, char* argv[]) {
     tuneAllocator();
+#ifdef ZEPRA_PAGE_PROCESS
+    // One page, for the browser that started this process
+    if (argc > 1 && std::string(argv[1]) == "--page-process") zepra_page_main();
+#endif
     std::cout << "╔══════════════════════════════════════════════════════════╗" << std::endl;
     {
         // Centred in the 58 columns of the box

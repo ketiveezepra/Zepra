@@ -126,8 +126,16 @@ DocumentAnswer DocumentBroker::fetch(const std::optional<FrameRecord>& asker, Fr
     std::string referrer = asker->initiatorUrl();
     std::string referrerPolicy = asked.referrerPolicy;
     RedirectState state;
+    const std::string first = url;
+    const auto left = [] {
+        DocumentAnswer answer;
+        answer.error = kNotAllowed;
+        answer.leftOrigin = true;
+        return answer;
+    };
 
     while (true) {
+        if (asked.sameOriginOnly && state.count > 0 && !Sec::sameOrigin(first, url)) return left();
         // ---- May the frame go there, and does anybody still want it to? ----
         if (state.count > 0 && !frames_.lookup(aroundToken)) return refused(url + fragment, kNoPage);
         if (wanted && !wanted()) return refused(url + fragment, "The frame went elsewhere.");
@@ -170,6 +178,8 @@ DocumentAnswer DocumentBroker::fetch(const std::optional<FrameRecord>& asker, Fr
             send.dropStored = state.dropStored;
         }
         TransportResponse got = transport_(send);
+        // (http became https; what came of it is not said either)
+        if (http && asked.sameOriginOnly && !got.url.empty() && !Sec::sameOrigin(first, got.url)) return left();
 
         const bool tooLarge = got.tooLarge && http && got.status > 0 && request.method == "GET" && !redirects(got);
         if ((!got.error.empty() && !tooLarge) || got.status <= 0) {
@@ -200,6 +210,8 @@ DocumentAnswer DocumentBroker::fetch(const std::optional<FrameRecord>& asker, Fr
             if (!FramePolicy::mayBeFramed(got.headers, url, around->frameAncestors()))
                 return refused(answer.url, "This site does not allow other pages to show it.");
             answer.policies = FramePolicy::policiesOf(got.headers);
+            for (const auto& [name, value] : got.headers)
+                if (lower(name) == "content-security-policy") answer.policyHeaders.push_back(value);
             answer.referrer = Sec::referrerUnder(referrerPolicy, referrer, url);
         }
         answer.contentType = contentType(got.headers);

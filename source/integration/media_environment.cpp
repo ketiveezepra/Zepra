@@ -79,11 +79,13 @@ void readDesktop() {
 }
 #endif
 
+// Used up by whoever provides the settings: the watcher or setDesktopPreferences()
+std::once_flag g_desktopSource;
+
 /// Reads the desktop's settings once (before the first page) and then every
 /// few seconds on a background thread, so a change of theme restyles pages
 void startWatchingDesktop() {
-    static std::once_flag once;
-    std::call_once(once, [] {
+    std::call_once(g_desktopSource, [] {
 #ifndef _WIN32
         if (std::getenv("ZEPRA_NO_DESKTOP_PREFERENCES")) return;
         readDesktop();
@@ -98,6 +100,21 @@ void startWatchingDesktop() {
 }
 
 }  // namespace
+
+DesktopSettings desktopSettings() {
+    startWatchingDesktop();
+    const DesktopPreferences& p = desktop();
+    return {p.dark.load(), p.reducedMotion.load(), p.contrast.load()};
+}
+
+void setDesktopPreferences(bool dark, bool reducedMotion, int contrast) {
+    std::call_once(g_desktopSource, [] {});
+    DesktopPreferences& p = desktop();
+    p.dark = dark;
+    p.reducedMotion = reducedMotion;
+    const int last = static_cast<int>(MediaEnvironment::Contrast::Custom);
+    p.contrast = contrast >= 0 && contrast <= last ? contrast : 0;
+}
 
 void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, double devicePixelRatio,
                                 double screenWidth, double screenHeight, bool scripting) {

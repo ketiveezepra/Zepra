@@ -497,6 +497,43 @@ TEST_F(DocumentBrokerTest, HstsAndAnswersFromElsewhere) {
     expectRefused(load(tab("http://a.test/"), "http://b.test/x"), {"http://b.test/x"});
 }
 
+TEST_F(DocumentBrokerTest, ALoadThatMayNotLeaveItsOrigin) {
+    DocumentRequest request;
+    request.sameOriginOnly = true;
+    const auto go = [&](const std::string& url) {
+        const FrameToken page = tab();
+        sent.clear();
+        request.url = url;
+        return broker.fetch(frames.lookup(page), page, 9, request);
+    };
+    answers["https://a.test/on"] = redirect("https://a.test/end");
+    answers["https://a.test/end"] = answer("x");
+    EXPECT_FALSE(go("https://a.test/on").leftOrigin);
+
+    // Only that it left: not where to, nor what is there
+    for (const char* to : {"https://b.test/secret", "https://www.a.test/", "http://a.test/", "https://a.test:444/"}) {
+        answers["https://a.test/go"] = redirect(to);
+        const DocumentAnswer got = go("https://a.test/go");
+        EXPECT_TRUE(got.leftOrigin) << to;
+        EXPECT_EQ(got.url + got.reason, "") << to;
+        expectNothingIn(got);
+        EXPECT_EQ(sent.size(), 1u) << to << " was asked";
+    }
+    answers["https://a.test/go"] = answer("secret");
+    answers["https://a.test/go"].url = "https://b.test/";
+    EXPECT_TRUE(go("https://a.test/go").leftOrigin);
+    answers["https://a.test/go"].error = "secret error";
+    EXPECT_NE(go("https://a.test/go").error, "secret error");
+}
+
+TEST_F(DocumentBrokerTest, ThePolicyHeadersAsTheyCame) {
+    answers["https://a.test/x"] = answer("x", {{"Content-Security-Policy", "frame-src 'none', sandbox"},
+                                               {"content-security-policy", "default-src 'self'"}, {"X-Other", "y"}});
+    const DocumentAnswer got = load(tab(), "https://a.test/x");
+    EXPECT_EQ(got.policyHeaders, (std::vector<std::string>{"frame-src 'none', sandbox", "default-src 'self'"}));
+    EXPECT_EQ(got.policies.size(), 3u);
+}
+
 // ---------------------------------------------------------------------------
 // The answer's own word
 // ---------------------------------------------------------------------------
