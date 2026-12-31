@@ -214,6 +214,7 @@ static Broker::TransportResponse brokerTransport(const Broker::TransportRequest&
     response.body = std::move(http.data);
     response.url = local && !options.frame ? std::move(http.realFile) : std::move(http.finalUrl);
     response.error = std::move(http.error);
+    response.tooLarge = http.tooLarge;
     return response;
 }
 

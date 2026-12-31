@@ -81,8 +81,6 @@
 #include "css/css_animations.hpp"
 #include "css/css_value_text.hpp"
 #include "rendering/web_font_loader.hpp"
-#include "core/inflate.hpp"
-#include "core/brotli.hpp"
 #include "rendering/web_font_decoder.hpp"
 #include "css/ua_stylesheet.h"
 #include "css/media_query.hpp"
@@ -133,6 +131,7 @@
 #include "favicons.hpp"
 #include "text_fit.hpp"
 #include "page_selection.hpp"
+#include "response_body.hpp"
 #include "site_info.hpp"
 #include "version.h"
 #include "zepra_log.hpp"
@@ -801,6 +800,7 @@ struct PageLoadResult {
     bool download = false;
     std::string mimeType;
     std::string contentDisposition;
+    bool fileTooLarge = false;   // the download's `content` is not here: the download engine fetches it
     bool replayed = false;  // a parked background-tab page, shown now (history already has it)
     ZepraBrowser::FramePolicy::ContentPolicies policies;   // what its headers say about frames
     std::vector<std::string> policyHeaders;                // the values those are from, for a page process
@@ -963,6 +963,7 @@ struct HttpResponse {
     size_t transferred = 0;                                        // bytes off the wire
     Zepra::Networking::NetErrorKind errorKind{};   // NetErrorKind::None (X11 defines None) until no answer came
     bool blocked = false;                                          // refused by the security policy
+    bool tooLarge = false;                                         // the error: no body, but the status and the headers
     std::string realFile;                                          // a local file's file: URL after symbolic links
     bool tainted = false;                                          // script may not read it, nor what its errors say
     Zepra::WebCore::ResourceResponseInfo details;                  // headers, timings, body preview (Network panel)
@@ -1105,42 +1106,8 @@ static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& met
     return M::GET;
 }
 
-// One HTTP(S) or file:// request, recorded in the tab's Network panel from
-// start to finish. Safe to call from any thread.
-// A body sent with Content-Encoding gzip, deflate or br, decoded. httpRequest
-// asks for those encodings (see acceptEncodingFor), and CDNs compress even
-// when asked for identity. A stream that does not decode is kept as it
-// came. Bodies are capped at 256 MB decoded.
-static void decodeContentEncoding(std::string& data, std::string encoding) {
-    std::transform(encoding.begin(), encoding.end(), encoding.begin(), ::tolower);
-    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.back()))) encoding.pop_back();
-    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.front()))) encoding.erase(encoding.begin());
-    if (encoding.empty() || encoding == "identity" || data.empty()) return;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
-    constexpr size_t kMaxDecoded = size_t(256) << 20;
-    std::vector<uint8_t> out;
-    bool ok = false;
-    if (encoding == "gzip" || encoding == "x-gzip") {
-        ok = Zepra::Compress::inflateGzip(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
-    } else if (encoding == "deflate") {
-        // "deflate" is a zlib stream, but some servers send raw DEFLATE
-        ok = Zepra::Compress::inflateZlib(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
-        if (!ok) {
-            out.clear();
-            ok = Zepra::Compress::inflateRaw(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
-        }
-    } else if (encoding == "br") {
-        ok = Zepra::Compress::brotliDecode(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::BrotliStatus::Ok;
-    }
-    if (ok) {
-        data.assign(out.begin(), out.end());
-    } else {
-        std::cerr << "[Browser] could not decode a " << encoding << " response body; keeping it as sent" << std::endl;
-    }
-}
-
 // The Accept-Encoding a request sends. Everything httpRequest fetches is
-// decoded by decodeContentEncoding, so compressed transfers are welcome,
+// decoded (response_body.hpp), so compressed transfers are welcome,
 // except for byte ranges and media: a Range applies to the encoded bytes,
 // and audio/video do not compress anyway.
 static const char* acceptEncodingFor(const HttpRequestOptions& options) {
@@ -1220,6 +1187,8 @@ static std::string realFileUrl(const std::string& path) {
 
 #include "../UI/browser/page_seams.hpp"
 
+// One HTTP(S) or file:// request, recorded in the tab's Network panel from
+// start to finish. Safe to call from any thread.
 HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptions& options) {
     if (inPageProcess()) ToBrowser::notHere("The network");
     HttpResponse response;
@@ -1302,7 +1271,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
             std::cerr << "[Browser] FAILED " << url << ": " << response.error << " (" << (int)elapsedMs << " ms)" << std::endl;
         }
         Zepra::WebCore::ResourceResponseInfo done = std::move(response.details);
-        done.status = response.statusCode;
+        done.status = response.error.empty() ? response.statusCode : 0;
         done.statusText = response.statusText;
         done.mimeType = response.contentType;
         done.bodySize = response.data.size();
@@ -1515,9 +1484,26 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
             for (const auto& [name, value] : cached.conditionalHeaders) request.setHeader(name, value);
         }
         if (!options.body.empty()) request.setBody(options.body);
+
+        // Whether the body may take this much memory
+        namespace Body = ZepraBrowser::ResponseBody;
+        uint64_t limit = options.kind == Zepra::WebCore::ResourceKind::Media ? Body::kMediaLimit : Body::kLimit;
+        const auto mayHold = [&](uint64_t bytes) {
+            if (bytes > limit) response.tooLarge = true;
+            // (and whether the page process it is for has room, and still wants it)
+            return !response.tooLarge && ZepraBrowser::pageBodyGrows(bytes);
+        };
+        request.setBodyProgress([&](const Zepra::Networking::BodyProgress& body) {
+            // (a video or audio file that is opened as a page)
+            if (body.headers && options.kind == Zepra::WebCore::ResourceKind::Document &&
+                ZepraBrowser::Media::isPlayableMedia(url, contentTypeOf(*body.headers))) limit = Body::kMediaLimit;
+            if (body.announced > 0 && uint64_t(body.announced) > limit) response.tooLarge = true;
+            return mayHold(body.held);
+        });
         
         auto netResponse = client.send(request);
-        if (retriable && netResponse.hasError() && netResponse.statusCode() == 0) {
+        if (retriable && netResponse.hasError() && netResponse.statusCode() == 0 &&
+            netResponse.errorKind() != Zepra::Networking::NetErrorKind::Stopped) {
             std::cerr << "[Browser] " << url << ": " << netResponse.error() << "; retrying once" << std::endl;
             Zepra::Networking::HttpClient retryClient(config);
             netResponse = retryClient.send(request);
@@ -1540,14 +1526,15 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         response.details.mimeType = response.contentType;
         Zepra::WebCore::fillResponseDetails(response.details, netResponse);
         
+        if (!netResponse.hasError() &&
+            !Body::decode(netResponse.takeBody(), netResponse.header("Content-Encoding"), response.data, mayHold)) {
+            netResponse.setError("The transfer was stopped", Zepra::Networking::NetErrorKind::Stopped);
+        }
         if (netResponse.hasError()) {
             response.success = false;
-            response.error = netResponse.error();
+            response.error = response.tooLarge ? Body::tooLargeText(limit) : netResponse.error();
             response.errorKind = netResponse.errorKind();
         } else {
-            const auto& body = netResponse.body();
-            response.data = std::string(body.begin(), body.end());
-            decodeContentEncoding(response.data, netResponse.header("Content-Encoding"));
             if (response.statusCode == 304 && cached.result == HC::Store::Result::Validate) {
                 // Not modified: the stored answer, with its headers brought up to date
                 HC::StoredResponse full;
@@ -7654,12 +7641,14 @@ void render() {
                     request.tabId = loadTab->id;
                     request.url = result.url;
                     request.pageUrl = loadTab->previousUrl;
-                    request.haveBody = true;
+                    request.haveBody = !result.fileTooLarge;
                     request.mimeType = result.mimeType;
                     request.contentDisposition = result.contentDisposition;
                     request.body = std::make_shared<std::string>(std::move(result.content));
                     askToDownload(std::move(request));
                     allowed = false;
+                } else if (allowed && result.fileTooLarge) {
+                    g_downloads.start(result.url);
                 } else if (allowed) {
                     g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
                                              std::move(result.content));
@@ -8635,10 +8624,12 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
                     case NK::Timeout: result.errorKind = EK::Timeout; break;
                     case NK::Tls: result.errorKind = EK::Tls; break;
                     case NK::Certificate: result.errorKind = EK::Certificate; break;
-                    default: result.errorKind = resp.blocked ? EK::Blocked : EK::Other; break;
+                    default:
+                        result.errorKind = resp.blocked ? EK::Blocked : resp.tooLarge ? EK::TooLarge : EK::Other;
+                        break;
                 }
             }
-            if (success && !postData) {
+            if ((success || resp.tooLarge) && !postData) {
                 std::string disposition;
                 for (const auto& [name, value] : resp.headers) {
                     if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
@@ -8652,6 +8643,8 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
                     result.download = true;
                     result.mimeType = resp.contentType;
                     result.contentDisposition = disposition;
+                    result.fileTooLarge = resp.tooLarge;
+                    result.error.clear();
                 }
             }
             g_loadResults.push_back(std::move(result));

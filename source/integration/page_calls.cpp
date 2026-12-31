@@ -399,8 +399,8 @@ void PageConnection::fetched(uint64_t serial, Job& job, Broker::PageResponse res
     runWaiting();
 }
 
-/// Unless the transport asks pageBodyGrows(), one that runs keeps its thread to
-/// the end, and what it brings is dropped
+/// One that runs ends when its transport next asks pageBodyGrows(); what it
+/// brings is dropped
 void PageConnection::cancelFetch(const PP::FetchCancel& cancel) {
     if (cancel.bodyId != 0) dropBody(cancel.bodyId);
     if (cancel.fetchId == 0) return;

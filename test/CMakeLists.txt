@@ -890,7 +890,7 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endforeach()
     # Web security rules in the real browser against local servers (also needs python3)
-    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents storage tab_sandbox viewers)
+    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents storage tab_sandbox viewers body_limit)
         add_test(NAME BrowserSecurity.${rule}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
@@ -996,6 +996,19 @@ if(NOT WIN32)
     target_link_libraries(security_policy_test pthread)
 endif()
 add_test(NAME SecurityPolicyTests COMMAND security_policy_test)
+
+# How much of a response body the browser holds, and Content-Encoding within that
+add_executable(response_body_tests response_body_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/response_body.cpp
+               ${PROJECT_SOURCE_DIR}/source/webCore/core/brotli.cpp
+               ${PROJECT_SOURCE_DIR}/source/webCore/core/inflate.cpp)
+target_include_directories(response_body_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/webCore)
+target_link_libraries(response_body_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(response_body_tests pthread)
+endif()
+add_test(NAME ResponseBodyTests COMMAND response_body_tests)
 
 # Which pages may be shown in a frame: X-Frame-Options and CSP
 add_executable(frame_policy_test frame_policy_test.cpp

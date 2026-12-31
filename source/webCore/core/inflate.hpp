@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "output_growth.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -22,7 +24,7 @@ enum class InflateStatus {
     Truncated,     ///< input ended before the stream did
     BadData,       ///< the stream breaks the format
     BadChecksum,   ///< zlib Adler-32 or gzip CRC-32/size didn't match
-    TooLarge,      ///< output would pass maxOut
+    TooLarge,      ///< output would pass maxOut, or mayGrow said no
 };
 
 const char* inflateStatusName(InflateStatus status);
@@ -32,15 +34,15 @@ constexpr size_t kNoOutputLimit = std::numeric_limits<size_t>::max();
 /// Decode a raw DEFLATE stream, appending to out. consumed (if given) gets
 /// the number of input bytes the stream used, rounded up to a whole byte.
 InflateStatus inflateRaw(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                         size_t maxOut = kNoOutputLimit, size_t* consumed = nullptr);
+                         size_t maxOut = kNoOutputLimit, size_t* consumed = nullptr, const MayGrow& mayGrow = {});
 
 /// Decode a zlib stream (2-byte header, DEFLATE data, Adler-32).
 InflateStatus inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                          size_t maxOut = kNoOutputLimit, size_t* consumed = nullptr);
+                          size_t maxOut = kNoOutputLimit, size_t* consumed = nullptr, const MayGrow& mayGrow = {});
 
 /// Decode a gzip file: one or more members, each checked against its CRC-32 and size.
 InflateStatus inflateGzip(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                          size_t maxOut = kNoOutputLimit);
+                          size_t maxOut = kNoOutputLimit, const MayGrow& mayGrow = {});
 
 uint32_t adler32(const uint8_t* data, size_t size, uint32_t start = 1);
 uint32_t crc32(const uint8_t* data, size_t size, uint32_t start = 0);

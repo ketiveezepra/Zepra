@@ -112,6 +112,7 @@ struct TransportResponse {
     /// that of the file itself, after symbolic links. Empty: the request's.
     std::string url;
     std::string error;
+    bool tooLarge = false;       ///< the error: the status and the headers are there, the body is not
 };
 
 class NetBroker {

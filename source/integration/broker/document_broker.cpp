@@ -181,7 +181,8 @@ DocumentAnswer DocumentBroker::fetch(const std::optional<FrameRecord>& asker, Fr
         // (http became https; what came of it is not said either)
         if (http && asked.sameOriginOnly && !got.url.empty() && !Sec::sameOrigin(first, got.url)) return left();
 
-        if (!got.error.empty() || got.status <= 0) {
+        const bool tooLarge = got.tooLarge && http && got.status > 0 && request.method == "GET" && !redirects(got);
+        if ((!got.error.empty() && !tooLarge) || got.status <= 0) {
             DocumentAnswer answer;
             answer.url = url + fragment;
             answer.error = got.error.empty() ? "The page could not be loaded" : got.error;
@@ -216,6 +217,8 @@ DocumentAnswer DocumentBroker::fetch(const std::optional<FrameRecord>& asker, Fr
         answer.contentType = contentType(got.headers);
         answer.disposition = lastValue(got.headers, "content-disposition");
         answer.body = std::move(got.body);
+        answer.tooLarge = tooLarge;
+        answer.error = std::move(got.error);
         return answer;
     }
 }
