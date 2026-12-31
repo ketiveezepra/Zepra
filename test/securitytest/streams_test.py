@@ -132,7 +132,7 @@ class StreamServer:
                     connection.answer(404, [], "not found")
                 sock.shutdown(socket.SHUT_RDWR)   # (closing alone leaves it to the file on it)
         except OSError:
-            pass
+            pass   # the browser hung up, as it may at any time: the checks go by what was seen until then
 
     def seen(self, path):
         with self.lock:
@@ -407,7 +407,7 @@ def secure_page(display, checks):
                         time.sleep(0.1)
                         raw.sendall(b"\0")
                 except OSError:
-                    pass
+                    pass   # the browser gave the connection up: how soon is what is noted below
             server.note("never done", round(time.time() - begun))
 
         def stuck_socket(c):
