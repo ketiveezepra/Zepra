@@ -509,6 +509,7 @@ private:
     Zepra::Runtime::Object* storageEventProto_ = nullptr;
     Zepra::Runtime::Object* localStorage_ = nullptr;
     Zepra::Runtime::Object* sessionStorage_ = nullptr;
+    Zepra::Runtime::Object* customEventProto_ = nullptr;
     Zepra::Runtime::Object* errorEventProto_ = nullptr;
     Zepra::Runtime::Object* promiseRejectionEventProto_ = nullptr;
     bool reportingError_ = false;   ///< an error or unhandledrejection event is being dispatched

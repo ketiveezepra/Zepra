@@ -15,6 +15,10 @@ const char* windowInterfacesScript() {
     return R"JS(
 (function () {
   'use strict';
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event, MessageEvent = globalThis.MessageEvent;
+  var listOf = Array.from.bind(Array);
   var def = __zepraDefineGlobal;
   var post = __zepraPostTask;
   var report = __zepraReportThrown;   // the browser's own: the page may replace reportError
@@ -585,14 +589,14 @@ const char* windowInterfacesScript() {
           return fonts;
         },
         'delete': remove,
-        clear: function () { Array.from(faces.keys()).forEach(remove); },
+        clear: function () { listOf(faces.keys()).forEach(remove); },
         has: function (face) { return faces.has(face); },
-        forEach: function (fn, self) { Array.from(faces.keys()).forEach(function (face) { fn.call(self, face, face, fonts); }); },
+        forEach: function (fn, self) { listOf(faces.keys()).forEach(function (face) { fn.call(self, face, face, fonts); }); },
         keys: function () { return faces.keys(); },
         values: function () { return faces.keys(); },
-        entries: function () { return Array.from(faces.keys()).map(function (f) { return [f, f]; })[Symbol.iterator](); },
+        entries: function () { return listOf(faces.keys()).map(function (f) { return [f, f]; })[Symbol.iterator](); },
         check: function () { return true; },
-        load: function () { return Promise.resolve(Array.from(faces.keys())); }
+        load: function () { return Promise.resolve(listOf(faces.keys())); }
       };
       members[Symbol.iterator] = members.values;
       Object.getOwnPropertyNames(members).concat([Symbol.iterator]).forEach(function (name) {

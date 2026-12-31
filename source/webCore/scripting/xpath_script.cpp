@@ -22,6 +22,9 @@ const char* xpathScript() {
   'use strict';
   if (typeof XPathEvaluator !== 'undefined') return;
   var def = __zepraDefineGlobal;
+  // The browser's own from here on: Prototype.js and MooTools replace
+  // Array.from with one that cannot read a Set
+  var listOf = Array.from.bind(Array);
 
   var syntaxError = function (text) {
     throw new DOMException("Failed to execute 'evaluate' on 'Document': The string '" + text + "' is not a valid XPath expression.", 'SyntaxError');
@@ -87,7 +90,7 @@ const char* xpathScript() {
     return out.length === nodes.length ? out : null;
   };
   var ordered = function (nodes) {
-    var unique = Array.from(new Set(nodes));
+    var unique = listOf(new Set(nodes));
     if (unique.length < 2) return unique;
     var walked = unique.length > 64 ? orderedByWalk(unique) : null;
     if (walked) return walked;
@@ -168,13 +171,13 @@ const char* xpathScript() {
     'substring-after': function (a) { var s = str(a[0]), t = str(a[1]), i = s.indexOf(t); return i < 0 ? '' : s.slice(i + t.length); },
     'substring': function (a) {
       var from = Math.round(num(a[1])), to = a.length > 2 ? from + Math.round(num(a[2])) : Infinity;
-      return Array.from(str(a[0])).filter(function (ch, i) { return i + 1 >= from && i + 1 < to; }).join('');
+      return listOf(str(a[0])).filter(function (ch, i) { return i + 1 >= from && i + 1 < to; }).join('');
     },
-    'string-length': function (a, c) { return Array.from(a.length ? str(a[0]) : stringValue(c.node)).length; },
+    'string-length': function (a, c) { return listOf(a.length ? str(a[0]) : stringValue(c.node)).length; },
     'normalize-space': function (a, c) { return (a.length ? str(a[0]) : stringValue(c.node)).replace(/[ \t\r\n]+/g, ' ').replace(/^ | $/g, ''); },
     'translate': function (a) {
-      var from = Array.from(str(a[1])), to = Array.from(str(a[2]));
-      return Array.from(str(a[0])).map(function (ch) { var i = from.indexOf(ch); return i < 0 ? ch : (to[i] || ''); }).join('');
+      var from = listOf(str(a[1])), to = listOf(str(a[2]));
+      return listOf(str(a[0])).map(function (ch) { var i = from.indexOf(ch); return i < 0 ? ch : (to[i] || ''); }).join('');
     },
     'boolean': function (a) { return bool(a[0]); },
     'not': function (a) { return !bool(a[0]); },

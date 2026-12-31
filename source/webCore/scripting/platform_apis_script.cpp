@@ -24,6 +24,9 @@ const char* platformApisScript() {
     return R"JS(
 (function () {
   'use strict';
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event, MessageEvent = globalThis.MessageEvent;
   var P = typeof __zepraPlatform === 'object' ? __zepraPlatform : null;
   if (!P || typeof EventTarget !== 'function' || typeof DOMException !== 'function') return;
   var def = __zepraDefineGlobal;

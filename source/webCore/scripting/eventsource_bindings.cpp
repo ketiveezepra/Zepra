@@ -101,12 +101,16 @@ bool isSafelistedContentType(const std::string& value) {
 // origin) and 'error' (true: reconnecting, false: failed).
 const char* const kEventSourceScript = R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event;
+  var classes = { Event: Event, MessageEvent: window.MessageEvent };
   var open = __zepraEventSourceOpen, shut = __zepraEventSourceClose, beacon = __zepraSendBeacon;
   var hidden = function (target, name, value) {
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
   var makeEvent = function (type, ctorName, props) {
-    var ev = null, C = typeof window[ctorName] === 'function' ? window[ctorName] : null;
+    var ev = null, C = typeof classes[ctorName] === 'function' ? classes[ctorName] : null;
     try { if (C) ev = new C(type, {}); } catch (e) { ev = null; }
     if (!ev) { try { ev = new Event(type, {}); } catch (e) { ev = null; } }
     if (!ev) {

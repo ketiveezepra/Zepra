@@ -402,6 +402,9 @@ const char* messagePortScript() {
     return R"JS(
 (function (natives) {
   'use strict';
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event, MessageEvent = globalThis.MessageEvent;
   var hidden = function (target, name, value) {
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
