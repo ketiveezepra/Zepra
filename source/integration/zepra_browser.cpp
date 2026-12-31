@@ -61,6 +61,9 @@
 #include <nxgfx/text.h>
 #include <platform/display_info.h>
 #include "nxrender_cpp.h"
+#if defined(__linux__)
+#include "platform/linux_offscreen_platform.h"
+#endif
 #include "nxfont.h"
 #include "reox_nxrender_bridge.h"
 #include "../nxrender-cpp/nxpdf/nx_pdf.h"
@@ -5330,6 +5333,8 @@ void clear(uint32_t c) {
 // ZEPRA_CAPTURE_MS milliseconds (default 8000, counted from process start) is
 // written to that file. It reads the GL frame itself, so it works when the
 // screen is off or covered.
+// ZEPRA_OFFSCREEN=1 (Linux) is its companion: the browser draws without a
+// window or a display, in software. See platform/linux_offscreen_platform.h.
 static const auto g_captureClockStart = std::chrono::steady_clock::now();
 static void captureFrameIfRequested() {
     static const char* path = std::getenv("ZEPRA_CAPTURE");
@@ -9875,6 +9880,10 @@ static bool validate_startup_resources() {
 }
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
+#if defined(__linux__)
+    // The ZEPRA_OFFSCREEN test hook, before anything here starts a thread
+    if (!NXRender::prepareOffscreenPlatform()) return 1;
+#endif
     // zepra_browser [--recovery] [URL | file path]
     const ZepraBrowser::Recovery::CommandLine commandLine = ZepraBrowser::Recovery::parseCommandLine(argc, argv);
     if (commandLine.recovery) {

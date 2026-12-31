@@ -22,6 +22,7 @@ set(NXRENDER_SOURCES
     nxgfx/path/path_builder.cpp
     nxgfx/path/tessellator.cpp
     nxgfx/path/stroke.cpp
+    nxgfx/gl_lookup.cpp
     nxgfx/shader.cpp
     nxgfx/batch_renderer.cpp
     nxgfx/texture_atlas.cpp
@@ -274,8 +275,11 @@ if(UNIX AND NOT APPLE)
     target_sources(nxrender PRIVATE
         platform/linux_x11.cpp
         platform/linux_wayland.cpp
+        # Direct system calls belong in the OS layer (tools/neolyx/check_os_isolation.sh)
+        ../platform/src/os/linux/offscreen/linux_offscreen.cpp
+        ../platform/src/os/linux/offscreen/linux_offscreen_platform.cpp
     )
-    target_link_libraries(nxrender PUBLIC X11 Xrandr pthread)
+    target_link_libraries(nxrender PUBLIC X11 Xrandr pthread ${CMAKE_DL_LIBS})
     target_compile_definitions(nxrender PUBLIC ZEPRA_PLATFORM_LINUX)
 endif()
 

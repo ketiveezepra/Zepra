@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Compare Zepra's rendering with Chrome's, case by case.
+"""Compare Zepra's rendering with Chrome's, or its window with offscreen painting, case by case.
 
-    tools/render-compat/compare.py [--bin PATH] [--out DIR] [--only AREA] [--case NAME]
+    tools/render-compat/compare.py [--offscreen] [--bin PATH] [--out DIR] [--only AREA] [--case NAME]
 
 Each cases/*.html page holds up to 16 cases. Both browsers load it; harness.js reports each
 marked element's geometry (compared within GEOMETRY_TOLERANCE px) and both frames are
 captured (each case's area compared pixel by pixel). Writes report.md and, for every
 failing case, NAME.png (Zepra | Chrome | difference). Exits 1 when a case listed as passing
 in baseline.txt fails. Needs Xvfb, google-chrome (or --chrome PATH) and Pillow.
+
+--offscreen loads each page in Zepra twice instead, in its window and without one
+(ZEPRA_OFFSCREEN), and expects the same geometry and the same frame, to the last pixel.
+Exits 1 on any difference. Needs Mesa's EGL, no Chrome.
 """
 import argparse, functools, http.server, json, os, re, shutil, signal, subprocess, sys
 import tempfile, threading, time
@@ -18,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 CASES = HERE / "cases"
 BASELINE = HERE / "baseline.txt"
 CASE_W, CASE_H = 340, 180
+SCREEN = "1900x1080"          # Xvfb's, and what the browser believes in without a display
 GEOMETRY_TOLERANCE = 1.0      # px
 TEXT_TOLERANCE = 3.0          # px, pages whose boxes are sized by glyphs
 PIXEL_DELTA = 48              # a channel further off than this is a different pixel
@@ -30,19 +35,15 @@ STRAY_PIXELS = 34             # a missing 5 px bullet leaves 37, the worst good 
 
 
 def start_xvfb():
-    for n in range(121, 160):
-        if os.path.exists(f"/tmp/.X{n}-lock"):
-            continue
-        p = subprocess.Popen(["Xvfb", f":{n}", "-noreset", "-screen", "0", "1900x1080x24", "-nolisten", "tcp"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(50):
-            if os.path.exists(f"/tmp/.X11-unix/X{n}"):
-                time.sleep(0.3)
-                return p, f":{n}"
-            if p.poll() is not None:
-                break
-            time.sleep(0.1)
-    sys.exit("compare.py: could not start Xvfb")
+    """On a display number that Xvfb finds free itself: other runs start servers too."""
+    read, write = os.pipe()
+    p = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-noreset", "-screen", "0", f"{SCREEN}x24", "-nolisten", "tcp"],
+                         pass_fds=[write], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(write)
+    with os.fdopen(read) as number:
+        display = number.readline().strip()   # empty when Xvfb ends
+    if not display: sys.exit("compare.py: could not start Xvfb")
+    return p, f":{display}"
 
 
 def serve(results):
@@ -59,8 +60,11 @@ def serve(results):
 
 
 def run_zepra(binary, url, shot, display, log):
+    """In a window on `display`, or without one when that is None."""
     with tempfile.TemporaryDirectory(prefix="render-compat-") as home:
-        env = dict(os.environ, DISPLAY=display, HOME=home, XDG_CONFIG_HOME=home + "/c", XDG_DATA_HOME=home + "/d",
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "ZEPRA_OFFSCREEN")}
+        env.update({"DISPLAY": display} if display else {"ZEPRA_OFFSCREEN": SCREEN})
+        env.update(HOME=home, XDG_CONFIG_HOME=home + "/c", XDG_DATA_HOME=home + "/d",
                    XDG_CACHE_HOME=home + "/k", ZEPRA_CAPTURE=str(shot), ZEPRA_CAPTURE_MS="4000")
         with open(log, "wb") as f:
             p = subprocess.Popen([binary, url], env=env, stdout=f, stderr=subprocess.STDOUT)
@@ -82,6 +86,7 @@ def run_chrome(chrome, url, shot):
     with tempfile.TemporaryDirectory(prefix="render-compat-") as prof:
         subprocess.run([chrome, "--headless=new", f"--user-data-dir={prof}", "--hide-scrollbars", "--no-first-run",
                         "--force-device-scale-factor=1", "--window-size=1420,1000", "--virtual-time-budget=3000",
+                        "--enable-unsafe-swiftshader",   # WebGL without a graphics card
                         f"--screenshot={shot}", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 
@@ -125,16 +130,79 @@ def geometry_diff(z, c, tol):
     return out
 
 
+def off_by(a, b):
+    """A mask of the pixels where two frames differ at all."""
+    return functools.reduce(ImageChops.lighter, ImageChops.difference(a, b).split()).point(lambda v: 255 if v else 0)
+
+
+def compare_offscreen(binary, out, only, case):
+    """The window against no window. Both draw with llvmpipe and the same GL state, so nothing
+    is a rounding difference: the whole frame must be equal, the browser's own interface too."""
+    results, rows, bad = {}, [], 0
+    srv = serve(results); base = f"http://127.0.0.1:{srv.server_port}"
+    xvfb, display = start_xvfb()
+    try:
+        for page in sorted(CASES.glob("*.html")):
+            area = page.stem
+            if only not in area: continue
+            shots, reports = {}, {}
+            for kind in ("window", "offscreen"):   # one after the other: the address bar shows the URL, so it is the same
+                shot = shots[kind] = out / f"{area}-{kind}.bmp"
+                shot.unlink(missing_ok=True)
+                died = run_zepra(binary, f"{base}/{page.name}?{area}", shot, display if kind == "window" else None,
+                                 out / f"{area}-{kind}.log")
+                if died is not None: print(f"{area}: Zepra ({kind}) exited early (status {died})")
+                reports[kind] = results.pop(area, None)
+            w, o = reports["window"], reports["offscreen"]
+            images = [Image.open(shots[k]).convert("RGB") if shots[k].exists() else None for k in ("window", "offscreen")]
+            corner = origin(images[0]) if images[0] else None
+            why = []
+            if not w or not o: why.append("no geometry reported")
+            if not all(images): why.append("no frame captured")
+            elif not corner: why.append("the page is not in the frame")
+            elif images[0].size != images[1].size: why.append(f"frame of {images[1].size}, the window's is {images[0].size}")
+            if why:
+                rows.append((area, why, "")); bad += 1; continue
+            mask = off_by(*images)
+            count = mask.histogram()[255]
+            if count:
+                for kind, im in zip(("window", "offscreen", "difference"), (*images, mask)): im.save(out / f"{area}-{kind}.png")
+            # Named by case where possible; the row of the page counts everything
+            if not case:
+                rows.append((area, [f"differs in {mask.getbbox()}"] if count else [], count)); bad += bool(count)
+            for name, wr in w.items():
+                if case not in name: continue
+                x, y = corner[0] + int(wr["at"][0]), corner[1] + int(wr["at"][1])
+                count = mask.crop((x, y, x + CASE_W, y + CASE_H)).histogram()[255]
+                why = [f"{count} pixels differ"] if count else []
+                if o.get(name) != wr: why.append(f"geometry {o.get(name)} want {wr}")
+                rows.append((f"{area}.{name}", why, count)); bad += bool(why)
+    finally:
+        xvfb.terminate(); xvfb.wait(); srv.shutdown()
+    if not rows: sys.exit("compare.py: no such case")
+    lines = [f"# Zepra without a window compared with its window: {len(rows) - bad} of {len(rows)} equal", "",
+             "| Page or case | Result | Pixels off |", "| :-- | :-- | --: |"]
+    lines += [f"| {name} | {'equal' if not why else '; '.join(why)[:400]} | {count} |" for name, why, count in rows]
+    (out / "report.md").write_text("\n".join(lines) + "\n")
+    print(f"{len(rows) - bad}/{len(rows)} pages and cases are equal; report: {out}/report.md")
+    for name, why, _ in rows:
+        if why: print(f"  {name}: {'; '.join(why)[:260]}")
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default=str(HERE.parent.parent / "build_ninja/bin/zepra_browser"))
     ap.add_argument("--chrome", default=shutil.which("google-chrome") or shutil.which("chromium"))
     ap.add_argument("--out"); ap.add_argument("--only", default=""); ap.add_argument("--case", default="")
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--offscreen", action="store_true", help="compare Zepra's window with Zepra without one, not with Chrome")
     a = ap.parse_args()
-    if not a.chrome: sys.exit("compare.py: no Chrome or Chromium found (--chrome PATH)")
+    if a.offscreen and a.update_baseline: sys.exit("compare.py: --offscreen has no baseline: everything must be equal")
+    if not a.offscreen and not a.chrome: sys.exit("compare.py: no Chrome or Chromium found (--chrome PATH)")
     if not os.access(a.bin, os.X_OK): sys.exit(f"compare.py: no browser at {a.bin}")
     out = Path(a.out or tempfile.mkdtemp(prefix="render-compat-out-")); out.mkdir(parents=True, exist_ok=True)
+    if a.offscreen: return compare_offscreen(a.bin, out, a.only, a.case)
 
     results, rows, strays = {}, [], {}
     srv = serve(results); base = f"http://127.0.0.1:{srv.server_port}"

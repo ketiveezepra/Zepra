@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>large</title>
+<link rel="stylesheet" href="base.css">
+<style>
+/* A page of 30,000 px, shown at 20,000: the board lies there, and the marker stays in the corner */
+.origin { position: fixed; }
+#board { position: absolute; left: 0; top: 20000px; width: 1400px; height: 760px; }
+#before { height: 30000px; width: 1000px; background: linear-gradient(#fff, #fff); }
+.scroller { width: 320px; height: 160px; overflow: hidden; background: #eee; }
+.row { height: 20px; }
+</style>
+<div id="before"></div>
+<div class="origin"></div>
+<div id="board">
+<div class="case" data-case="tall-gradient"><div style="margin-top:-9000px;width:300px;height:18000px;background:linear-gradient(#c33,#3a5 45%,#36c 50.5%,#fc0)"></div></div>
+<div class="case" data-case="wide-row"><div class="scroller"><div data-m style="width:16000px;height:120px;background:repeating-linear-gradient(90deg,#36c 0 25px,#fc0 25px 50px)"></div></div></div>
+<div class="case" data-case="many-rows"><div class="scroller" id="rows"></div></div>
+<div class="case" data-case="many-boxes"><div id="boxes" style="width:320px;height:160px;position:relative"></div></div>
+<div class="case" data-case="large-round-box"><div style="width:4000px;height:4000px;margin:-1880px 0 0 -3700px;border-radius:2000px;background:#33aa55"></div></div>
+<div class="case" data-case="large-group"><div style="opacity:.5;width:3000px;height:3000px;margin:-1000px;background:#3366cc"><div class="r" style="position:relative;left:1050px;top:1050px;width:100px;height:80px"></div></div></div>
+<div class="case" data-case="large-canvas"><canvas width="3000" height="2000" style="width:300px;height:160px"></canvas></div>
+<div class="case" data-case="scrolled-box"><div class="scroller" id="scrolled"><div style="height:12000px;background:repeating-linear-gradient(#33aa55 0 30px,#fff 30px 60px)"></div></div></div>
+</div>
+<script>
+(function () {
+  var rows = '', boxes = '';
+  for (var i = 0; i < 1500; i++) rows += '<div class="row" style="background:hsl(' + (i * 7 % 360) + ',70%,60%)"></div>';
+  for (i = 0; i < 1200; i++) boxes += '<div style="position:absolute;left:' + (i % 40) * 8 + 'px;top:' + Math.floor(i / 40) * 5 +
+    'px;width:6px;height:4px;background:hsl(' + (i * 11 % 360) + ',80%,45%)"></div>';
+  document.getElementById('rows').innerHTML = rows;
+  document.getElementById('rows').scrollTop = 24010;
+  document.getElementById('boxes').innerHTML = boxes;
+  document.getElementById('scrolled').scrollTop = 7015;
+  var c = document.querySelector('[data-case="large-canvas"] canvas').getContext('2d');
+  c.fillStyle = '#fd0'; c.fillRect(0, 0, 3000, 2000);
+  c.fillStyle = '#36c'; c.beginPath(); c.arc(1500, 1000, 800, 0, Math.PI * 2); c.fill();
+  // Chrome's --screenshot starts at the top wherever the page is scrolled to
+  if (location.search.indexOf('?chrome') === 0) document.getElementById('board').style.top = '0';
+  else window.scrollTo(0, 20000);
+})();
+</script>
+<script src="harness.js"></script>

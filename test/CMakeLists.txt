@@ -170,6 +170,21 @@ else()
 endif()
 add_test(NAME NxRenderTests COMMAND nxrender_tests)
 
+# Drawing without a window (Linux): the offscreen context, the lookup of GL
+# functions with it, and the ZEPRA_OFFSCREEN test hook. ENABLE_EXPORTS: the
+# program counts the graphics cards that Mesa's libraries open.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(offscreen_fake_egl MODULE offscreen_fake_egl.cpp)
+    add_executable(offscreen_gl_tests offscreen_gl_tests.cpp)
+    set_target_properties(offscreen_gl_tests PROPERTIES ENABLE_EXPORTS ON)
+    add_dependencies(offscreen_gl_tests offscreen_fake_egl)
+    target_compile_definitions(offscreen_gl_tests PRIVATE OFFSCREEN_FAKE_EGL="$<TARGET_FILE:offscreen_fake_egl>")
+    target_include_directories(offscreen_gl_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(offscreen_gl_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
+    add_test(NAME OffscreenGlTests COMMAND offscreen_gl_tests)
+    set_tests_properties(OffscreenGlTests PROPERTIES TIMEOUT 300)
+endif()
+
 # The text field of the sign-in dialogs: editing keys, selection, copy and paste
 add_executable(auth_ui_tests auth_ui_tests.cpp
                ${PROJECT_SOURCE_DIR}/UI/settings/auth_ui.cpp
@@ -1009,5 +1024,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(page_process_sandbox_tests GTest::gtest pthread)
         add_test(NAME PageProcessSandboxTests COMMAND page_process_sandbox_tests)
         set_tests_properties(PageProcessSandboxTests PROPERTIES TIMEOUT 300)
+
+        # Painting inside that sandbox, with the frames in shared memory
+        add_executable(offscreen_sandbox_tests offscreen_sandbox_tests.cpp ${ZEPRA_IPC_SOURCES}
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/page_process_sandbox.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/syscall_filter.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/landlock.cpp)
+        target_include_directories(offscreen_sandbox_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
+                                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc
+                                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox)
+        target_compile_options(offscreen_sandbox_tests PRIVATE -fno-sanitize=vptr)   # as above
+        target_link_libraries(offscreen_sandbox_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
+        add_test(NAME OffscreenSandboxTests COMMAND offscreen_sandbox_tests)
+        set_tests_properties(OffscreenSandboxTests PROPERTIES TIMEOUT 300)
     endif()
 endif()

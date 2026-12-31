@@ -8,6 +8,7 @@
 #include <iostream>
 
 #ifdef __linux__
+#include "platform/linux_offscreen_platform.h"
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
 #elif defined(_WIN32)
@@ -28,6 +29,14 @@ DisplayInfo& DisplayInfo::instance() {
 
 void DisplayInfo::queryFromOS() {
 #ifdef __linux__
+    if (const OffscreenScreen& offscreen = offscreenScreen(); offscreen.asked) {
+        metrics_.screenWidth = offscreen.width;
+        metrics_.screenHeight = offscreen.height;
+        metrics_.dpi = 96.0f;
+        metrics_.devicePixelRatio = 1.0f;
+        return;
+    }
+
     Display* display = XOpenDisplay(nullptr);
     if (!display) {
         std::cerr << "[DisplayInfo] Failed to open X11 display, using defaults" << std::endl;

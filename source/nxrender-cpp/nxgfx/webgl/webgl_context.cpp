@@ -3,11 +3,7 @@
 
 #include "webgl_context.h"
 #include "nxgfx/gl_includes.h"
-#ifdef __linux__
-#include <GL/glx.h>
-#elif defined(__APPLE__)
-#include <OpenGL/OpenGL.h>
-#endif
+#include "nxgfx/gl_lookup.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -226,23 +222,10 @@ struct GLFunctions {
 
 GLFunctions g;
 
-void* getProc(const char* name) {
-#ifdef __linux__
-    return reinterpret_cast<void*>(glXGetProcAddress(reinterpret_cast<const GLubyte*>(name)));
-#elif defined(_WIN32)
-    return reinterpret_cast<void*>(wglGetProcAddress(name));
-#elif defined(__APPLE__)
-    return nxAppleGetProcAddress(name);
-#else
-    (void)name;
-    return nullptr;
-#endif
-}
-
 // Loads the entry points once a context is current; false when a required one is missing
 bool loadFunctions() {
     if (g.loaded) return true;
-    #define LOAD(field, name) g.field = reinterpret_cast<std::remove_reference_t<decltype(g.field)>>(getProc(name))
+    #define LOAD(field, name) g.field = reinterpret_cast<std::remove_reference_t<decltype(g.field)>>(glFunction(name))
     LOAD(CreateShader, "glCreateShader");
     LOAD(ShaderSource, "glShaderSource");
     LOAD(CompileShader, "glCompileShader");
@@ -366,7 +349,7 @@ bool loadFunctions() {
     #undef LOAD
     // Older drivers expose the framebuffer object calls only as EXT_framebuffer_object
     if (!g.GenFramebuffers) {
-        #define LOAD_EXT(field, name) if (!g.field) g.field = reinterpret_cast<std::remove_reference_t<decltype(g.field)>>(getProc(name))
+        #define LOAD_EXT(field, name) if (!g.field) g.field = reinterpret_cast<std::remove_reference_t<decltype(g.field)>>(glFunction(name))
         LOAD_EXT(GenFramebuffers, "glGenFramebuffersEXT");
         LOAD_EXT(DeleteFramebuffers, "glDeleteFramebuffersEXT");
         LOAD_EXT(BindFramebuffer, "glBindFramebufferEXT");
@@ -716,15 +699,7 @@ WebGLRenderingContext::~WebGLRenderingContext() {
 }
 
 bool WebGLRenderingContext::glAvailable() {
-#ifdef _WIN32
-    return wglGetCurrentContext() != nullptr;
-#elif defined(__linux__)
-    return glXGetCurrentContext() != nullptr;
-#elif defined(__APPLE__)
-    return CGLGetCurrentContext() != nullptr;
-#else
-    return false;
-#endif
+    return glContextCurrent();
 }
 
 void WebGLRenderingContext::resize(int width, int height) {

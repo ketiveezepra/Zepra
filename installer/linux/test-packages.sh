@@ -74,6 +74,8 @@ fi
 missing="$(ldd "$APP/bin/zepra_browser" | grep 'not found' || true)"
 [ -z "$missing" ] || fail "missing libraries: $missing"
 ok "every library it links is there"
+# libEGL is loaded only to draw without a window; many systems do not have it
+[ -z "$(ldd "$APP/bin/zepra_browser" | grep libEGL || true)" ] || fail "it links to libEGL, which must stay optional"
 for f in "$APP/resources/icons/zepra.svg" "$APP/resources/start/index.html" "$APP/resources/whatsnew/index.html" "$APP/legal/LICENSE.md" "$ICON"; do
     [ -s "$f" ] || fail "missing file: $f"
 done
@@ -112,6 +114,13 @@ start() {   # start <name> [URL]: as an ordinary user with a home directory
     runuser -u tester -- env HOME=/home/tester "${RUN[@]}" "$@" > "$LOG" 2>&1 &
     BROWSER=$!
     wait_for 60 window || fail "$name: no window with class zepra-browser"
+}
+browser_maps() {   # the files the running browser has in memory (in an AppImage its name is AppRun)
+    # As its own user: root may not look into another user's process in a container
+    runuser -u tester -- bash -c '
+        for process in /proc/[0-9]*; do
+            [[ "$(readlink "$process/exe" 2>/dev/null)" != */zepra_browser ]] || exec cat "$process/maps"
+        done'
 }
 shot() { import -window root "$OUT/$1.png"; }
 close_window() {   # what a window manager sends for the close button (Ubuntu 24.04's xdotool has no windowquit)
@@ -165,8 +174,21 @@ green() {
     [ "$(convert "$OUT/page.png" -fill black +opaque '#00c853' -fill white -opaque '#00c853' -format '%[fx:int(100*mean)]' info:)" -ge 40 ]
 }
 wait_for 30 green || fail "the page is not on screen (page.png)"
+browser_maps > "$OUT/maps.txt"
+grep -q '/zepra_browser$' "$OUT/maps.txt" || fail "could not see what the browser has in memory"
+! grep libEGL "$OUT/maps.txt" || fail "the browser loaded libEGL for its window"
 quit page
 ok "loads a page: HTML, CSS and JavaScript work, and it is on screen"
+
+# Drawing without a window (the test hook) where libEGL is missing: an error, not a crash
+if [ -z "$(ldconfig -p | grep 'libEGL\.so\.1' || true)" ]; then
+    status=0
+    timeout 60 runuser -u tester -- env -u DISPLAY HOME=/home/tester ZEPRA_OFFSCREEN=1 "${RUN[@]}" > "$OUT/no-egl.log" 2>&1 || status=$?
+    [ "$status" -eq 1 ] && grep -q 'no EGL library' "$OUT/no-egl.log" || fail "no-egl: exit status $status, or no clear message"
+    ok "without libEGL the browser works, and drawing without a window gives an error"
+else
+    echo "  skip  libEGL came with the tools of this check, so running without it was not tried"
+fi
 
 # TLS with the system's certificates
 if [ "${OFFLINE:-}" != 1 ]; then
