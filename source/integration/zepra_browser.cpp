@@ -111,6 +111,7 @@
 #include "recovery_mode.hpp"
 #include "crash_log.hpp"
 #include "downloads.hpp"
+#include "download_fetch.hpp"
 #include "updater.hpp"
 #include "account.hpp"
 #include "local_accounts.hpp"
