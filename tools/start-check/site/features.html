@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Features</title>
+<style>
+  body { margin: 0; padding: 16px; font: 15px/1.45 sans-serif; background: #fafafa; color: #222 }
+  h1 { margin: 0 0 8px; font-size: 26px }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap }
+  .card { flex: 1 1 200px; padding: 12px; border-radius: 12px; background: #fff; box-shadow: 0 2px 8px rgba(0, 0, 0, .2) }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px }
+  .grid i { height: 22px; border-radius: 6px; background: linear-gradient(90deg, #7c4dff, #ff80ab) }
+  table { border-collapse: collapse } td, th { border: 1px solid #999; padding: 3px 8px }
+  .serif { font-family: serif } .mono { font-family: monospace }
+</style></head>
+<body>
+<h1>What this system shows</h1>
+<div class="cards">
+  <div class="card">
+    <b>Text</b>
+    <p>Plain, <b>bold</b>, <i>italic</i>, <u>underlined</u>, <a href="#">a link</a>.
+      <span class="serif">Serif text.</span> <span class="mono">Monospace text.</span></p>
+    <p>हिन्दी: नमस्ते, यह ज़ेप्रा है। தமிழ்: வணக்கம்<br>中文 日本語 한국어 العربية עברית<br>😀 🐈 🎉 → ✓ ₹ €</p>
+  </div>
+  <div class="card">
+    <b>Form</b>
+    <p><input value="Text field" size="14"> <input type="checkbox" checked> <input type="radio" checked></p>
+    <p><select><option>A choice</option></select> <button>A button</button></p>
+    <p><textarea rows="2" cols="22">Lines of text</textarea></p>
+  </div>
+  <div class="card">
+    <b>Table and grid</b>
+    <table><tr><th>One</th><th>Two</th></tr><tr><td>1</td><td>2</td></tr></table>
+    <div class="grid"><i></i><i></i><i></i><i></i></div>
+  </div>
+</div>
+<div class="cards" style="margin-top: 12px">
+  <div class="card"><b>SVG</b><br><svg width="150" height="90" viewBox="0 0 150 90"><circle cx="45" cy="45" r="38" fill="#ffca28"/><path d="M90 80 L120 15 L148 80 Z" fill="#26a69a"/></svg></div>
+  <div class="card"><b>Canvas</b><br><canvas id="flat" width="150" height="90"></canvas></div>
+  <div class="card"><b>WebGL</b><br><canvas id="solid" width="150" height="90"></canvas></div>
+  <div class="card"><b>Picture</b><br><img id="picture" width="90" height="90" alt="A picture"></div>
+</div>
+<script>
+const found = { webgl: "no", webgl2: "no" };
+const attempt = (name, look) => { try { found[name] = String(look()); } catch (e) { found[name] = "error: " + e.message; } };
+
+const flat = document.getElementById("flat").getContext("2d");
+flat.fillStyle = "#42a5f5"; flat.fillRect(0, 0, 150, 90);
+flat.fillStyle = "#fff"; flat.font = "20px sans-serif"; flat.fillText("Drawn text", 20, 52);
+document.getElementById("picture").src = document.getElementById("flat").toDataURL("image/png");
+
+attempt("webgl", () => {
+  const gl = document.getElementById("solid").getContext("webgl");
+  if (!gl) return "no";
+  const shader = (type, text) => { const s = gl.createShader(type); gl.shaderSource(s, text); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, "attribute vec2 p; varying vec2 v; void main() { v = p; gl_Position = vec4(p, 0.0, 1.0); }"));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, "precision mediump float; varying vec2 v; void main() { gl_FragColor = vec4(v * 0.5 + 0.5, 0.7, 1.0); }"));
+  gl.linkProgram(program); gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.9, -0.9, 0.9, -0.9, 0, 0.9]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.clearColor(0.1, 0.1, 0.2, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  return "yes: " + gl.getParameter(gl.VERSION);
+});
+attempt("webgl2", () => document.createElement("canvas").getContext("webgl2") ? "yes" : "no");
+attempt("user agent", () => navigator.userAgent);
+attempt("platform", () => navigator.platform);
+attempt("window", () => innerWidth + "x" + innerHeight + " at " + devicePixelRatio);
+attempt("H.264 video", () => document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"') || "no");
+attempt("MP3 sound", () => new Audio().canPlayType("audio/mpeg") || "no");
+attempt("storage", () => { localStorage.setItem("a", "1"); return localStorage.getItem("a") === "1" ? "yes" : "no"; });
+fetch("/told/features?" + Object.entries(found).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"));
+</script></body></html>

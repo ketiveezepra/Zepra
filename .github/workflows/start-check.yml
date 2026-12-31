@@ -1,0 +1,142 @@
+name: Start check (Windows and macOS)
+
+# Builds Zepra for Windows and macOS, then starts it on clean machines, opens pages and
+# takes pictures (tools/start-check). Nothing is released: the apps are attached to the run
+# for testing, without a signature. Linux has installer/linux/test-packages.sh for this.
+on:
+  workflow_dispatch:
+  # The check and the code that makes the windows; other changes: start it by hand
+  push:
+    paths:
+      - '.github/workflows/start-check.yml'
+      - 'tools/start-check/**'
+      - 'source/nxrender-cpp/platform/windows_wgl.cpp'
+      - 'source/nxrender-cpp/platform/macos_cocoa.mm'
+
+concurrency:
+  group: start-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # An app already built from the same source is taken from the cache
+  build-windows:
+    name: Build for Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out/ZepraBrowser-test-win64.zip
+          key: start-check-windows-${{ hashFiles('CMakeLists.txt', 'source/**', 'UI/**', 'external/**', 'include/**', 'resources/**', 'tools/start-check/package.py') }}
+      # The toolchain and options of ci.yml
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: true
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p
+            freetype:p harfbuzz:p
+            openssl:p curl:p zlib:p
+      - if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON
+          cmake --build build --parallel --target zepra_browser
+      - if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tools/start-check/package.py build out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows
+          path: out/ZepraBrowser-test-win64.zip
+          if-no-files-found: error
+
+  start-windows:
+    name: Start on Windows
+    needs: build-windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Only the check: the build's folders must not be there to help the app
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/start-check
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-windows
+          path: app
+      - run: Expand-Archive app/ZepraBrowser-test-win64.zip C:\zepra
+      # These machines have no graphics card: Windows' own OpenGL 1.1 is all there is, as on
+      # a computer without its graphics driver. To be known, but not a reason to fail
+      - name: Without a graphics driver
+        continue-on-error: true
+        run: python tools/start-check/start_check.py C:\zepra\ZepraBrowser\zepra_browser.exe results/no-driver --only first-start,page --title "Windows without a graphics driver"
+      # Mesa's software OpenGL stands in for a graphics driver
+      - name: Get Mesa
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-ntldd"
+          Copy-Item -Recurse C:\zepra\ZepraBrowser C:\zepra\with-mesa
+          C:\msys64\usr\bin\bash.exe -lc "export PATH=/ucrt64/bin:`$PATH; cd /c/zepra/with-mesa && cp /ucrt64/bin/opengl32.dll . && cp -n /ucrt64/bin/libgallium_wgl.dll . ; for f in opengl32.dll libgallium_wgl.dll; do [ -f `$f ] && ntldd -R `$f | grep -io 'ucrt64.bin.[^ ]*\.dll' | sed 's/.*[\\\\/]//' | sort -u | while read d; do cp -n /ucrt64/bin/`$d . ; done; done; ls *.dll"
+      - name: With a graphics driver
+        run: python tools/start-check/start_check.py C:\zepra\with-mesa\zepra_browser.exe results/driver --title "Windows with a graphics driver (Mesa, in software)" --env GALLIUM_DRIVER=llvmpipe
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-windows
+          path: results
+
+  build-macos:
+    name: Build for macOS
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out/ZepraBrowser-test-macos.zip
+          key: start-check-macos-${{ hashFiles('CMakeLists.txt', 'source/**', 'UI/**', 'external/**', 'include/**', 'resources/**', 'installer/macos/Info.plist', 'tools/start-check/package.py') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          brew install ninja pkg-config freetype harfbuzz webp openssl@3 json-c
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake --build build --parallel "$(sysctl -n hw.ncpu)" --target zepra_browser
+          python3 tools/start-check/package.py build out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-macos
+          path: out/ZepraBrowser-test-macos.zip
+          if-no-files-found: error
+
+  start-macos:
+    name: Start on macOS
+    needs: build-macos
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/start-check
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-macos
+          path: app
+      - run: ditto -x -k app/ZepraBrowser-test-macos.zip "$HOME/zepra"
+      # Most Macs have no Homebrew: away with it, so the app cannot use its files
+      - run: sudo mv /opt/homebrew /opt/homebrew.away
+      - run: /usr/bin/python3 tools/start-check/start_check.py "$HOME/zepra/ZepraBrowser.app/Contents/MacOS/ZepraBrowser" results --title "macOS"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-macos
+          path: results
