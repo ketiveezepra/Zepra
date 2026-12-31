@@ -225,6 +225,9 @@ void MediaRegistry::installStreamNatives(Object* api) {
 const char* MediaRegistry::streamShimSource() {
     return R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event;
   if (typeof __zepraMedia === 'undefined' || typeof EventTarget !== 'function' || typeof window.MediaSource !== 'undefined') return;
   var N = __zepraMedia;
   var KEY = {};                 // only this file constructs SourceBuffers

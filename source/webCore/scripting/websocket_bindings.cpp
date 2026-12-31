@@ -105,6 +105,9 @@ bool isProtocolToken(const std::string& protocol) {
 // reason, bytes never sent).
 const char* const kWebSocketScript = R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event, MessageEvent = globalThis.MessageEvent;
   var open = __zepraWebSocketOpen, push = __zepraWebSocketSend, shut = __zepraWebSocketClose,
       buffered = __zepraWebSocketBuffered;
   var hidden = function (target, name, value) {

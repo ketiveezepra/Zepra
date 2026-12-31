@@ -48,8 +48,11 @@ const char* webAnimationsScript() {
   var report = __zepraReportThrown;   // the browser's own: the page may replace reportError
   var setAnimated = __zepraSetAnimatedStyle;
   var now = function () { return (g.performance && performance.now) ? performance.now() : Date.now(); };
-  var raf = g.requestAnimationFrame ? function (f) { return g.requestAnimationFrame(f); } : function (f) { return setTimeout(function () { f(now()); }, 16); };
-  var microtask = g.queueMicrotask ? function (f) { g.queueMicrotask(f); } : function (f) { Promise.resolve().then(f); };
+  // The browser's own from here on: zone.js (Angular) replaces these, and the
+  // loop below would keep the page's zone busy on every frame
+  var frameOf = g.requestAnimationFrame, microtaskOf = g.queueMicrotask, setTimeout = g.setTimeout, Map = g.Map;
+  var raf = frameOf ? function (f) { return frameOf.call(g, f); } : function (f) { return setTimeout(function () { f(now()); }, 16); };
+  var microtask = microtaskOf ? function (f) { microtaskOf.call(g, f); } : function (f) { Promise.resolve().then(f); };
   var abortError = function (msg) {
     if (typeof DOMException === 'function') return new DOMException(msg, 'AbortError');
     var e = new Error(msg); e.name = 'AbortError'; return e;
