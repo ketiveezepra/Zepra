@@ -6676,6 +6676,16 @@ private:
     const LayoutBox* indexedRoot_ = nullptr;
     uint64_t indexedPass_ = 0;
 
+public:
+    /// Drops the index of the page measured last, which may be closed; the
+    /// next question builds it again
+    void forget() {
+        index_ = {};
+        indexedRoot_ = nullptr;
+        indexedPass_ = 0;
+    }
+
+private:
     void reindex() {
         if (indexedRoot_ != g_layoutRoot.get() || indexedPass_ != g_layoutPass) {
             index_.build(currentPage());
@@ -6712,10 +6722,11 @@ private:
     }
 };
 
-static Zepra::WebCore::PageGeometry* pageGeometry() {
+static BrowserPageGeometry& tabGeometry() {
     static BrowserPageGeometry geometry;
-    return &geometry;
+    return geometry;
 }
+static Zepra::WebCore::PageGeometry* pageGeometry() { return &tabGeometry(); }
 
 // A script that read geometry after changing the DOM left a box tree that
 // was never painted: give it screen positions so hit-testing works before
@@ -6895,6 +6906,7 @@ static double g_trimmedAt = 0;
 static void trimHeap() {
     static const bool log = std::getenv("ZEPRA_GC_LOG") && std::atoi(std::getenv("ZEPRA_GC_LOG")) != 0;
     const double started = steadyMs();
+    Zepra::Runtime::CellHeap::current().releaseSpareMemory();
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
@@ -7017,6 +7029,7 @@ static void freeClosedPages() {
         ZepraBrowser::g_lazyImageLoader.dropUnused();
         gfx::dropSvgTexturesUnusedSince(svgClockAtClose);   // (drawn again when another page needs one)
         Zepra::WebCore::MediaQueryList::dropExpired();
+        tabGeometry().forget();
         ZepraBrowser::HttpCache::shared().releaseMemoryCopies();   // the disk still has them
         trimHeap();
     }

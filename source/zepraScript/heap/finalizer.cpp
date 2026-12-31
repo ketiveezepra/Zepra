@@ -47,4 +47,9 @@ bool CellHeap::finalizeSome(double budgetMs) {
     finalizing_ = false;
     return true;
 }
+
+void CellHeap::releaseSpareMemory() {
+    if (doomed_.empty() && !finalizing_) std::vector<Doomed>().swap(doomed_);
+}
+
 } // namespace Zepra::Runtime

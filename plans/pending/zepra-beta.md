@@ -661,8 +661,26 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     count: Stack Overflow stayed at its check.
   - Checks: 1,639 of 1,639 tests, with new cases in `frames_test.py` and the new `tab_unload_test.py`. Not run: an ASan
     build, macOS, Windows, the 25-site sweep.
-  - Left: BBC News adds about 300 MB as the open page, and leaves more behind when closed than on 26 December
-    (333 MB against 211 on 30 December); the cause is not found.
+  - Left: BBC News as the open page, and what it leaves behind when closed: step 1.4t.
+- **1.4t Zepra's own scripts compiled once (M).** Each page and frame parsed and compiled the 20 scripts Zepra runs before
+  the page's own, 42 times on BBC News, and kept 34 MB of the same code. Written and tested on Linux on 31 December.
+  - The first page of a thread compiles them; the others run the same bytecode, which makes functions of their own.
+    `ZEPRA_SHARE_OWN_SCRIPTS=0` turns it off. Workers still compile theirs.
+  - Finished functions no longer carry the compiler's three constant tables (128 bytes each); the collector's list of dead
+    cells (12 MB after a large collection) and the index of a closed page's boxes go when the heap is trimmed.
+  - **Result, Release, old and new at the same time on the live sites (MB).** BBC News alone, two runs each: open 639 and
+    619, then 591 and 579; after closing 340 and 319, then 306 and 307. 10 sites, `--unload 20`, four runs each: open 818,
+    757, 853 and 842 (average 818), then 746, 777, 754 and 717 (749); after closing 387, 390, 393 and 424 (399), then 375,
+    388, 379 and 365 (377). Stack Overflow stayed at its check in two of the old runs and three of the new, which lowers
+    those totals; the runs where it loaded were 853 and 842, then 777. UI thread CPU 98-102 s, then 92-104.
+    **The 550 MB and 260 MB are still not met.**
+  - Checks: the full test suite on Linux; two reviews of the change for leaks between pages and for lifetimes found nothing.
+    Not run: an ASan build, macOS, Windows, test262, the 25-site sweep.
+  - Left with BBC News open (sampled): 57 MB in tables of plain objects keyed by large numbers, which are stored as arrays
+    up to the highest one (about 25 MB to gain; it changes how every object stores numbers, so not just before a
+    release); 23 MB of records of native functions (7-12); 30 MB of property tables (3.5 in their index); interfaces for
+    WebGL and canvas made in every frame (8). After closing: about 80 MB of nearly empty heap pages, held by a few small
+    blocks each (saved TLS sessions with their certificates, the new tab page's functions).
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,

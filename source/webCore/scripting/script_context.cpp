@@ -611,6 +611,143 @@ std::vector<std::string> ScriptContext::sourceNames() const {
     return names;
 }
 
+namespace {
+
+/**
+ * The scripts Zepra runs in every page before the page's own (names
+ * "<zepra-..."), compiled once per thread: a page with frames would otherwise
+ * compile and hold some 2.5 MB of the same code in each. Running a chunk makes
+ * new functions of the running realm, which share the compiled code only.
+ *
+ * A script whose code holds an object of its realm is not kept (a tagged
+ * template's strings). Nor may one use a class's private names: they are
+ * numbered as it is parsed, so all realms' classes would be one to `#x in o`.
+ */
+class OwnScripts {
+public:
+    using Chunk = std::shared_ptr<const Zepra::Bytecode::BytecodeChunk>;
+
+    static Chunk find(const std::string& name, const std::string& code, uint32_t firstLine) {
+        for (const Script& script : *scripts())
+            if (script.firstLine == firstLine && script.name == name && script.code == code) return script.chunk;
+        return nullptr;
+    }
+
+    static void keep(const std::string& name, const std::string& code, uint32_t firstLine,
+                     const std::shared_ptr<Zepra::Bytecode::BytecodeChunk>& chunk) {
+        static const bool off = std::getenv("ZEPRA_SHARE_OWN_SCRIPTS") && std::atoi(std::getenv("ZEPRA_SHARE_OWN_SCRIPTS")) == 0;
+        if (off || name.rfind("<zepra-", 0) != 0 || scripts()->size() >= kMost) return;
+        // The function around each script stays compiled. Flushed, it would be
+        // compiled again for the next page, with functions no other page shares
+        for (const Zepra::Runtime::Value& value : chunk->constants()) {
+            auto* object = value.isObject() && !value.isString() && !value.isBigInt() ? value.asObject() : nullptr;
+            if (object && object->isFunction()) static_cast<Zepra::Runtime::Function*>(object)->keepCompiled();
+        }
+        scripts()->push_back({name, code, firstLine, chunk});
+    }
+
+    static size_t& compiled() {
+        static thread_local size_t count = 0;
+        return count;
+    }
+
+private:
+    struct Script {
+        std::string name, code;
+        uint32_t firstLine;
+        Chunk chunk;   // a GC root of this thread's heap
+    };
+    static constexpr size_t kMost = 64;
+
+    // Never destroyed, as the thread's heap (CellHeap::current)
+    static std::vector<Script>* scripts() {
+        static thread_local auto* kept = new std::vector<Script>;
+        return kept;
+    }
+};
+
+} // namespace
+
+size_t ScriptContext::ownScriptsCompiled() { return OwnScripts::compiled(); }
+
+/// Source → AST → bytecode. Null when it has an error, which `result` and the
+/// console then have. `own`: one of OwnScripts
+std::shared_ptr<const Zepra::Bytecode::BytecodeChunk> ScriptContext::compileScript(
+    const std::string& code, const std::string& name, uint32_t firstLine, bool mutedErrors, bool own, ScriptResult& result) {
+    auto t0 = std::chrono::steady_clock::now();
+    auto sourceCode = Zepra::Frontend::SourceCode::fromString(code, name);
+
+    // Only evaluateConsole sets quietErrors_: its lines may await
+    using Goal = Zepra::Frontend::Parser::Goal;
+    Zepra::Frontend::Parser parser(sourceCode.get(), quietErrors_ ? Goal::Console : Goal::Script);
+    auto ast = parser.parseProgram();
+
+    auto t1 = std::chrono::steady_clock::now();
+    auto parseMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    // A slow parse is reported, never punished: the time is already
+    // spent, and dropping the script here saved nothing but threw away
+    // the page's app (a Debug build parses YouTube's 10.7 MB module in
+    // ~2.8 s, and the page then sat on its loading skeleton forever).
+    if (parseMs > 500) {
+        std::cout << "[JS] Slow parse (" << parseMs << "ms) for "
+                  << code.size() << " byte script" << std::endl;
+    }
+
+    if (parser.hasErrors()) {
+        // ZEPRA_DUMP_FAILED_SCRIPTS=<dir>: keep the source of each script
+        // that does not parse, for reproducing parser bugs
+        if (const char* dumpDir = std::getenv("ZEPRA_DUMP_FAILED_SCRIPTS")) {
+            std::string path = std::string(dumpDir) + "/failed-" + std::to_string(std::hash<std::string>{}(code)) + ".js";
+            if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(code.data(), 1, code.size(), f);
+                std::fclose(f);
+                std::cerr << "[JS] saved unparsable script (" << parser.errors().front() << ") to " << path << std::endl;
+            }
+        }
+        result.success = false;
+        result.error = "SyntaxError: " + parser.errors().front();
+        uint32_t line = 0, column = 0;
+        std::string message;
+        if (splitPosition(parser.errors().front(), line, column, message)) {
+            reportError("SyntaxError: " + message, name, line + firstLine - 1, column);
+        } else {
+            reportError(result.error, "", 0);
+        }
+        return nullptr;
+    }
+
+    // Fast path: skip SyntaxChecker for small scripts (<4KB).
+    // The checker catches const-without-init and break-outside-loop —
+    // real page inline scripts never trigger these. Saves a full AST walk.
+    static constexpr size_t SYNTAX_CHECK_THRESHOLD = 4096;
+    if (code.size() >= SYNTAX_CHECK_THRESHOLD) {
+        Zepra::Frontend::SyntaxChecker checker;
+        if (!checker.check(ast.get())) {
+            result.success = false;
+            result.error = "SyntaxError: Validation failed";
+            if (!quietErrors_) emitConsole("error", result.error);
+            return nullptr;
+        }
+    }
+
+    Zepra::Bytecode::BytecodeGenerator generator;
+    generator.setSource(name, firstLine, mutedErrors);
+    std::shared_ptr<Zepra::Bytecode::BytecodeChunk> chunk = generator.compile(ast.get());
+
+    if (generator.hasErrors() || !chunk) {
+        result.success = false;
+        result.error = generator.errors().empty()
+            ? std::string("SyntaxError: Bytecode generation failed")
+            : "SyntaxError: " + generator.errors().front();
+        if (!quietErrors_) emitConsole("error", result.error);
+        return nullptr;
+    }
+    if (own) ++OwnScripts::compiled();
+    if (own && generator.sharable()) OwnScripts::keep(name, code, firstLine, chunk);
+    return chunk;
+}
+
 ScriptResult ScriptContext::run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
                                 Zepra::Runtime::Value* thrown, uint32_t firstLine, bool mutedErrors) {
     Entry entry(*this);
@@ -651,75 +788,12 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
     auto t0 = std::chrono::steady_clock::now();
     
     try {
-        // Full compile pipeline: source → AST → bytecode → execute
-        auto sourceCode = Zepra::Frontend::SourceCode::fromString(code, name);
-        
-        // Only evaluateConsole sets quietErrors_: its lines may await
-        using Goal = Zepra::Frontend::Parser::Goal;
-        Zepra::Frontend::Parser parser(sourceCode.get(), quietErrors_ ? Goal::Console : Goal::Script);
-        auto ast = parser.parseProgram();
-        
+        const bool own = settingUp_ && !quietErrors_ && !mutedErrors;
+        std::shared_ptr<const Zepra::Bytecode::BytecodeChunk> chunk;
+        if (own) chunk = OwnScripts::find(name, code, firstLine);
+        if (!chunk) chunk = compileScript(code, name, firstLine, mutedErrors, own, result);
+        if (!chunk) return result;
         auto t1 = std::chrono::steady_clock::now();
-        auto parseMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-        
-        // A slow parse is reported, never punished: the time is already
-        // spent, and dropping the script here saved nothing but threw away
-        // the page's app (a Debug build parses YouTube's 10.7 MB module in
-        // ~2.8 s, and the page then sat on its loading skeleton forever).
-        if (parseMs > 500) {
-            std::cout << "[JS] Slow parse (" << parseMs << "ms) for "
-                      << code.size() << " byte script" << std::endl;
-        }
-        
-        if (parser.hasErrors()) {
-            // ZEPRA_DUMP_FAILED_SCRIPTS=<dir>: keep the source of each script
-            // that does not parse, for reproducing parser bugs
-            if (const char* dumpDir = std::getenv("ZEPRA_DUMP_FAILED_SCRIPTS")) {
-                std::string path = std::string(dumpDir) + "/failed-" + std::to_string(std::hash<std::string>{}(code)) + ".js";
-                if (FILE* f = std::fopen(path.c_str(), "wb")) {
-                    std::fwrite(code.data(), 1, code.size(), f);
-                    std::fclose(f);
-                    std::cerr << "[JS] saved unparsable script (" << parser.errors().front() << ") to " << path << std::endl;
-                }
-            }
-            result.success = false;
-            result.error = "SyntaxError: " + parser.errors().front();
-            uint32_t line = 0, column = 0;
-            std::string message;
-            if (splitPosition(parser.errors().front(), line, column, message)) {
-                reportError("SyntaxError: " + message, name, line + firstLine - 1, column);
-            } else {
-                reportError(result.error, "", 0);
-            }
-            return result;
-        }
-        
-        // Fast path: skip SyntaxChecker for small scripts (<4KB).
-        // The checker catches const-without-init and break-outside-loop —
-        // real page inline scripts never trigger these. Saves a full AST walk.
-        static constexpr size_t SYNTAX_CHECK_THRESHOLD = 4096;
-        if (code.size() >= SYNTAX_CHECK_THRESHOLD) {
-            Zepra::Frontend::SyntaxChecker checker;
-            if (!checker.check(ast.get())) {
-                result.success = false;
-                result.error = "SyntaxError: Validation failed";
-                if (!quietErrors_) emitConsole("error", result.error);
-                return result;
-            }
-        }
-        
-        Zepra::Bytecode::BytecodeGenerator generator;
-        generator.setSource(name, firstLine, mutedErrors);
-        auto chunk = generator.compile(ast.get());
-        
-        if (generator.hasErrors() || !chunk) {
-            result.success = false;
-            result.error = generator.errors().empty()
-                ? std::string("SyntaxError: Bytecode generation failed")
-                : "SyntaxError: " + generator.errors().front();
-            if (!quietErrors_) emitConsole("error", result.error);
-            return result;
-        }
         
         // Execute bytecode on VM
         ScriptRunGuard guard(vm_);

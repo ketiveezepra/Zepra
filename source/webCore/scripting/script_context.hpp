@@ -25,6 +25,7 @@
 namespace nxmedia { struct FetchResult; }
 
 // Forward declarations for ZepraScript internals
+namespace Zepra::Bytecode { class BytecodeChunk; }
 namespace Zepra::Runtime { 
     class VM; 
     class Context; // Internal context
@@ -548,6 +549,9 @@ public:
     /// Every handler set here is dropped, the browser's objects may go.
     void frameDiscarded();
     bool discarded() const { return discarded_; }
+    /// How many of its own scripts Zepra compiled on this thread; the pages
+    /// after the first use what it compiled
+    static size_t ownScriptsCompiled();
     /// Another frame may hold objects of this page, or this page some of
     /// another's: the context must live as long as the whole tab's page
     bool sharedWithOtherFrames() const { return shared_; }
@@ -870,6 +874,9 @@ private:
     /// value, `thrown` (optional) the exception that ended it
     ScriptResult run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
                      Zepra::Runtime::Value* thrown = nullptr, uint32_t firstLine = 1, bool mutedErrors = false);
+    std::shared_ptr<const Zepra::Bytecode::BytecodeChunk> compileScript(const std::string& code, const std::string& name,
+                                                                        uint32_t firstLine, bool mutedErrors, bool own,
+                                                                        ScriptResult& result);
     /// Reports a script's error to the console, at the position the engine gives
     void reportError(const std::string& text, const std::string& file, uint32_t line, uint32_t column = 0);
     /// Reports an uncaught value: an Error links to the first frame of its stack
