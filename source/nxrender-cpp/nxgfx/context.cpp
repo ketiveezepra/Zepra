@@ -15,15 +15,9 @@
 // Centralized OpenGL headers + constant defines
 #include "nxgfx/gl_includes.h"
 
-// GL extension proc loader (file-local — needed for FBO/wglGetProcAddress)
-#ifdef _WIN32
-#   define GET_GL_PROC(type, name) type name = (type)wglGetProcAddress(#name)
-#elif defined(__APPLE__)
-#   define GET_GL_PROC(type, name) type name = (type)nxAppleGetProcAddress(#name)
-#else
-#   include <GL/glx.h>
-#   define GET_GL_PROC(type, name) type name = (type)glXGetProcAddress((const GLubyte*)#name)
-#endif
+#include "nxgfx/gl_lookup.h"
+
+#define GET_GL_PROC(type, name) type name = reinterpret_cast<type>(glFunction(#name))
 
 
 namespace NXRender {

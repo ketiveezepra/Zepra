@@ -52,6 +52,9 @@ LIB_DEPENDS="$(cd "$WORK" && dpkg-shlibdeps -O "pkg/$PREFIX/bin/zepra_browser" |
 #   libavcodec  H.264, HEVC and AAC (FFmpeg; majors as in nxmedia's avcodec_backend.cpp)
 #   libpulse0, libasound2  sound
 #   fonts-noto-core  Hindi and other scripts that DejaVu lacks
+#   libegl1, libegl-mesa0, libgl1-mesa-dri  drawing without a window, in software
+#     (linux_offscreen.cpp). Only the test hook ZEPRA_OFFSCREEN does that today; they
+#     belong in Depends as soon as pages are painted that way.
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: zepra-browser
 Version: $DEB_VERSION
@@ -59,7 +62,7 @@ Section: web
 Priority: optional
 Architecture: $ARCH
 Depends: $LIB_DEPENDS, ca-certificates
-Recommends: fonts-noto-core, libasound2t64 | libasound2, libavcodec62 | libavcodec61 | libavcodec60, libpulse0, xdg-utils
+Recommends: fonts-noto-core, libasound2t64 | libasound2, libavcodec62 | libavcodec61 | libavcodec60, libegl1, libegl-mesa0, libgl1-mesa-dri, libpulse0, xdg-utils
 Provides: www-browser
 Installed-Size: $(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
 Maintainer: KetiveeAI <support@ketivee.com>

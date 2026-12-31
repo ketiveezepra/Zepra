@@ -4,12 +4,9 @@
 #include "nxgfx/shader.h"
 #include <algorithm>
 #include "nxgfx/gl_includes.h"
+#include "nxgfx/gl_lookup.h"
 #include <cstring>
 #include <iostream>
-
-#ifdef __linux__
-#include <GL/glx.h>
-#endif
 
 namespace NXRender {
 
@@ -64,23 +61,11 @@ NX_GL_FUNC(PFNGLUNIFORMMATRIX4FVPROC, glUniformMatrix4fv);
 
 static bool s_glFuncsLoaded = false;
 
-static void* getGLProc(const char* name) {
-#ifdef __linux__
-    return reinterpret_cast<void*>(glXGetProcAddress(reinterpret_cast<const GLubyte*>(name)));
-#elif _WIN32
-    return reinterpret_cast<void*>(wglGetProcAddress(name));
-#elif defined(__APPLE__)
-    return nxAppleGetProcAddress(name);
-#else
-    return nullptr;
-#endif
-}
-
 static void loadShaderFunctions() {
     if (s_glFuncsLoaded) return;
     s_glFuncsLoaded = true;
 
-    #define LOAD(name) nx_##name = reinterpret_cast<decltype(nx_##name)>(getGLProc(#name))
+    #define LOAD(name) nx_##name = reinterpret_cast<decltype(nx_##name)>(glFunction(#name))
     LOAD(glCreateShader);
     LOAD(glShaderSource);
     LOAD(glCompileShader);
