@@ -10,6 +10,7 @@
 #include "scripting/console_format.hpp"
 #include "scripting/dialog_history.hpp"
 #include "scripting/frame_host.hpp"
+#include "scripting/page_services.hpp"
 #include "heap/heap.hpp"
 #include <string>
 #include <functional>
@@ -502,8 +503,7 @@ public:
     
     // Global variables
     void setGlobal(const std::string& name, const std::string& value);
-    /// The page's URL: sets __zepraPageUrl and picks the origin whose
-    /// localStorage the page sees (web_storage.hpp)
+    /// The page's URL: sets __zepraPageUrl and the origin the page has
     void setPageUrl(const std::string& url);
     
     // Access internals
@@ -559,7 +559,7 @@ public:
     bool scriptingDisabled() const;
     /// The URL the page has its origin from: its own, or for about:blank and
     /// about:srcdoc in a frame that of the page that made the document.
-    /// Storage, cookies and what the page may load go by it.
+    /// Cookies and what the page may load go by it.
     const std::string& originUrl() const;
     /// What addresses in the page resolve against: its URL, or for
     /// about:blank and about:srcdoc in a frame the base URL of that page
@@ -585,16 +585,11 @@ public:
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
     /// <video>/<audio> playback (media_bindings.hpp)
     MediaRegistry* media() { return mediaRegistry_.get(); }
-    /// localStorage's origin ("" for an opaque page) and the areas behind
-    /// localStorage and sessionStorage (the DevTools Storage tab)
-    const std::string& storageOrigin() const { return storageOrigin_; }
-    StorageArea* localStorageArea();
-    StorageArea* sessionStorageArea() { return sessionStorage_.get(); }
-    /// Who has the tab's sessionStorage of an origin: it outlives the page
-    /// (HTML 12.2.2). Without one the page has its own. Set before setFrame().
-    void setSessionStorageSource(std::function<std::shared_ptr<StorageArea>(const std::string& origin)> source) {
-        sessionSource_ = std::move(source);
-    }
+    /// What the page keeps and shares, as the browser gives it: before
+    /// initialize(), or before the page's first script. Later ones take the
+    /// place of the earlier. Without them the page keeps what it stores to itself.
+    void setPageServices(PageServices services);
+    const PageServices& services() const { return services_; }
     
     // ====== NEW: Lifecycle Events ======
     
@@ -1139,12 +1134,14 @@ private:
     std::shared_ptr<PageGeometry> timedGeometry_;
     // Go before the VM whose objects point into them
     std::unique_ptr<DOMBindings> domBindings_;
-    // localStorage's origin (empty: an opaque page, which gets opaqueStorage_)
-    std::string storageOrigin_;
-    std::unique_ptr<StorageArea> opaqueStorage_;
-    std::shared_ptr<StorageArea> sessionStorage_;   // this page's sessionStorage
-    bool sessionShared_ = false;                    // ... is that of the tab, or of a frame around
-    std::function<std::shared_ptr<StorageArea>(const std::string&)> sessionSource_;
+    PageServices services_;
+    std::unique_ptr<WebStorageHost> ownStorage_;   // of a page that shares its storage with no other
+    std::deque<StorageChange> storageChanges_;     // `storage` events that are due
+    /// Where localStorage and sessionStorage are now; throws a SecurityError when the document is gone
+    WebStorageHost& webStorage();
+    /// Fires the `storage` events of what other documents changed, each as a
+    /// task. False when some are left as the turn's time is up.
+    bool fireStorageEvents(TaskTurn& turn);
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
     std::unique_ptr<MediaRegistry> mediaRegistry_;
     /// A media resource through fetchHandler_ (defined in media_bindings.cpp)

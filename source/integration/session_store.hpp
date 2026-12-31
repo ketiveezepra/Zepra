@@ -31,8 +31,8 @@ struct ClosedTab {
     std::vector<Page> back;
     std::vector<Page> forward;
     size_t index = 0;             // where it was in the tab strip
-    std::string storageOrigin;    // its sessionStorage, for that origin only
-    std::string sessionStorage;
+    std::string storageKey;       // whose sessionStorage of the tab this is: the page's
+    std::string sessionStorage;   // StorageBroker::saveSession()
 };
 
 /// The last closed tabs, newest last; the oldest go past kMax
@@ -53,6 +53,10 @@ public:
     size_t size() const { return tabs_.size(); }
     const ClosedTab* newest() const { return tabs_.empty() ? nullptr : &tabs_.back(); }
     void clear() { tabs_.clear(); }
+    /// The user clears the data of a site: a tab that comes back has none of it
+    void forgetSessionStorage(const std::string& storageKey) {
+        for (ClosedTab& tab : tabs_) if (tab.storageKey == storageKey) tab.sessionStorage.clear();
+    }
 
     /// Whether a page is one a reopened tab would show (not zepra://, about:blank or empty)
     static bool worthKeeping(const std::string& url);

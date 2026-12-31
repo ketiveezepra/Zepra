@@ -10,15 +10,18 @@
  * __zepraPlatform. Every callback and promise stays in the script's own
  * tables, so C++ keeps no script value between tasks. What another realm
  * causes (a channel message, a granted lock) reaches the script as a task
- * of the realm's event loop, through __zepraPlatform.deliver. The natives
- * are reachable by page script, so each one checks for itself what the page
- * may do (its own storage key, a secure context, user activation).
+ * of the realm's event loop, through __zepraPlatform.deliver.
+ *
+ * What is shared goes through the realm's PlatformHost (page_services.hpp):
+ * the browser decides whose channels, locks and clipboard text these are.
+ * What the realm checks itself only picks which members and errors a page
+ * sees. Without a host a channel reaches nobody, and locks are refused.
  *
  * The same script replaces structuredClone with the realm-to-realm
  * serializer (binary data, Blob, { transfer }).
  *
  * A realm that goes away (the page closes or navigates, the worker ends)
- * leaves the hub: its channels close and its locks are released.
+ * gives up its host: its channels close and its locks are released.
  */
 
 #pragma once
@@ -41,7 +44,7 @@ class PlatformRealm;
 struct PlatformPageHooks {
     /// Runs page script work as a task (run limits, errors reported, microtasks after)
     std::function<void(const std::function<void()>&, const char*)> runTask;
-    /// Whether the page has transient activation (navigator.clipboard needs it)
+    /// Whether the page has transient activation, for the text of clipboard errors
     std::function<bool()> transientActivation;
 };
 
@@ -71,9 +74,17 @@ void pumpPlatformApis(PlatformRealm* realm);
 /**
  * @brief The page's URL was set: navigator.locks, navigator.storage and
  * navigator.clipboard are defined when the page is a secure context and
- * removed when it is not. Runs no script; null does nothing.
+ * removed when it is not. From here on the page is told when the browser goes
+ * offline. Runs no script; null does nothing.
  */
 void platformPageUrlChanged(PlatformRealm* realm);
+
+/**
+ * @brief ScriptContext::setPageServices was called: the page and its workers
+ * leave the host they had, if any, and get one of the new services. Runs no
+ * script; null does nothing.
+ */
+void platformServicesChanged(PlatformRealm* realm);
 
 /// The script that defines the classes; evaluated once per realm, after the
 /// natives are in place and after EventTarget, DOMException and the streams

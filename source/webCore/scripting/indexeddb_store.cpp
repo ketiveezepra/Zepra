@@ -8,12 +8,14 @@
 
 #include "scripting/indexeddb_store.hpp"
 
+#include "scripting/webcrypto_algorithms.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
-#include <unordered_map>
+#include <limits>
 
 #include "zepra/os/fs.h"
 
@@ -25,6 +27,16 @@ using Clock = std::chrono::steady_clock;
 using Entry = std::pair<std::string, std::string>;  // (index key, store key)
 
 const char kFileHeader[] = "ZepraIndexedDB 1\n";
+
+// What a database, a store or an index takes besides its texts, a store name
+// in a transaction's scope, and the note that a record was not there before.
+// Counted, as there may be very many small ones.
+constexpr size_t kObjectOverhead = 256;
+constexpr size_t kScopeOverhead = 64;
+constexpr size_t kUndoOverhead = 128;
+
+constexpr size_t kMaxFileName = 200;   // (255 bytes are allowed; ".indexeddb.tmp" comes after it)
+const char kBadSuffix[] = ".bad";
 
 /// The smallest text that sorts after `text`
 std::string justAfter(const std::string& text) {
@@ -99,24 +111,12 @@ struct Reader {
     }
 };
 
-// ---- the origins of the process ----
-
-struct Registry {
-    std::string directory;
-    std::unordered_map<std::string, std::shared_ptr<IdbOrigin>> origins;
-};
-
-Registry& registry() {
-    static Registry r;
-    return r;
-}
-
-/// "https://a.test:8080" -> "https%3A%2F%2Fa.test%3A8080.indexeddb": a file
-/// name on every platform that no other origin maps to
-std::string fileNameFor(const std::string& origin) {
+/// The key with everything but letters, digits, '.', '-' and '_' escaped:
+/// "https://a.test:8080" -> "https%3A%2F%2Fa.test%3A8080"
+std::string escaped(const std::string& key) {
     static const char kHex[] = "0123456789ABCDEF";
     std::string name;
-    for (unsigned char c : origin) {
+    for (unsigned char c : key) {
         if (std::isalnum(c) || c == '.' || c == '-' || c == '_') {
             name += static_cast<char>(c);
         } else {
@@ -125,7 +125,20 @@ std::string fileNameFor(const std::string& origin) {
             name += kHex[c & 15];
         }
     }
-    return name + ".indexeddb";
+    return name;
+}
+
+/// The beginning of a long escaped name, '~', which no escaped name has, and the key's SHA-256
+std::string shortened(std::string name, const std::string& key) {
+    static const char kHex[] = "0123456789ABCDEF";
+    const auto digest = WebCrypto::digest(WebCrypto::Hash::Sha256, {key.begin(), key.end()});
+    name.resize(kMaxFileName - 1 - 2 * digest.size());
+    name += '~';
+    for (const uint8_t byte : digest) {
+        name += kHex[byte >> 4];
+        name += kHex[byte & 15];
+    }
+    return name;
 }
 
 }  // namespace
@@ -141,13 +154,26 @@ IdbOrigin::Index* IdbOrigin::Store::indexById(uint64_t id) {
     return nullptr;
 }
 
-IdbOrigin::IdbOrigin(std::string path) : path_(std::move(path)) {
-    if (path_.empty()) return;
-    std::string bytes;
-    if (!zepra::os::readFile(path_, bytes)) return;
-    if (!deserialize(bytes)) {
-        std::cerr << "[IndexedDB] unreadable file " << path_ << ", starting empty" << std::endl;
+void IdbOrigin::Store::rebuildIndexes() {
+    for (auto& [name, index] : indexes) index.entries.clear();
+    for (const auto& [key, record] : records) {
+        for (const auto& [id, indexKey] : record.indexKeys) {
+            if (Index* index = indexById(id)) index->entries.emplace(indexKey, key);
+        }
     }
+}
+
+IdbOrigin::IdbOrigin(std::string path) : path_(std::move(path)) {
+    if (path_.empty() || !zepra::os::exists(path_)) return;
+    std::string bytes;
+    if (!zepra::os::readFile(path_, bytes)) {
+        keepsFile_ = true;
+        std::cerr << "[IndexedDB] cannot read " << path_ << ": what is stored now is not kept" << std::endl;
+        return;
+    }
+    if (deserialize(bytes)) return;
+    keepsFile_ = !zepra::os::rename(path_, path_ + kBadSuffix);
+    std::cerr << "[IndexedDB] damaged file " << path_ << ", starting empty" << std::endl;
 }
 
 IdbOrigin::~IdbOrigin() = default;
@@ -158,42 +184,59 @@ IdbOrigin::~IdbOrigin() = default;
 
 uint64_t IdbOrigin::addClient(std::function<void()> wake) {
     const uint64_t id = nextId_++;
-    clients_[id] = std::move(wake);
+    clients_[id].wake = std::move(wake);
     return id;
 }
 
 void IdbOrigin::removeClient(uint64_t client) {
     if (!clients_.count(client)) return;
+    // One pass over each of what the origin has: a client may have thousands
     std::vector<uint64_t> ids;
     for (const auto& [id, tx] : transactions_) {
         if (tx.client == client) ids.push_back(id);
     }
-    for (uint64_t id : ids) abort(client, id);
-    ids.clear();
-    for (const auto& [id, connection] : connections_) {
-        if (connection.client == client) ids.push_back(id);
+    for (uint64_t id : ids) finish(client, id, false);
+    std::set<std::string> left, inUse, queued;
+    for (auto it = connections_.begin(); it != connections_.end();) {
+        const bool mine = it->second.client == client;
+        (mine ? left : inUse).insert(it->second.database);
+        it = mine ? connections_.erase(it) : std::next(it);
     }
-    for (uint64_t id : ids) close(client, id);
-    ids.clear();
-    for (const auto& [id, ticket] : tickets_) {
-        if (ticket.client == client) ids.push_back(id);
+    for (auto it = tickets_.begin(); it != tickets_.end();) {
+        const bool mine = it->second.client == client;
+        if (mine) queued.insert(it->second.database);
+        it = mine ? tickets_.erase(it) : std::next(it);
     }
-    for (uint64_t id : ids) dequeue(client, id);
-    notices_.erase(std::remove_if(notices_.begin(), notices_.end(), [client](const Notice& n) { return n.client == client; }),
-                   notices_.end());
+    for (const std::string& name : queued) {
+        auto database = databases_.find(name);
+        if (database == databases_.end()) continue;
+        std::erase_if(database->second.tickets, [this](uint64_t ticket) { return !tickets_.count(ticket); });
+    }
+    left.merge(queued);
+    for (const std::string& name : left) {
+        auto database = databases_.find(name);
+        if (database != databases_.end() && database->second.data.version == 0 && database->second.tickets.empty() && !inUse.count(name))
+            databases_.erase(database);
+    }
+    std::erase_if(notices_, [client](const Notice& n) { return n.client == client; });
     clients_.erase(client);
     wakeOthers(client);
 }
 
 void IdbOrigin::wake(uint64_t client) {
     auto it = clients_.find(client);
-    if (it != clients_.end() && it->second) it->second();
+    if (it == clients_.end()) return;
+    // A copy: the call may remove the client
+    const std::function<void()> call = it->second.wake;
+    if (call) call();
 }
 
 void IdbOrigin::wakeOthers(uint64_t client) {
-    for (const auto& [id, wakeClient] : clients_) {
-        if (id != client && wakeClient) wakeClient();
+    std::vector<uint64_t> ids;
+    for (const auto& [id, other] : clients_) {
+        if (id != client && other.wake) ids.push_back(id);
     }
+    for (uint64_t id : ids) wake(id);
 }
 
 // ----------------------------------------------------------------------------
@@ -214,7 +257,9 @@ double IdbOrigin::version(const std::string& name) const {
 }
 
 uint64_t IdbOrigin::enqueue(uint64_t client, const std::string& name) {
-    if (!clients_.count(client)) return 0;
+    auto owner = clients_.find(client);
+    if (owner == clients_.end() || owner->second.tickets >= limits_.tickets) return 0;
+    ++owner->second.tickets;
     const uint64_t id = nextId_++;
     databases_[name].tickets.push_back(id);
     tickets_[id] = Ticket{client, name};
@@ -228,22 +273,41 @@ bool IdbOrigin::isFront(uint64_t ticket) const {
     return database != databases_.end() && !database->second.tickets.empty() && database->second.tickets.front() == ticket;
 }
 
+bool IdbOrigin::ownsTicket(uint64_t client, uint64_t ticket) const {
+    auto it = tickets_.find(ticket);
+    return it != tickets_.end() && it->second.client == client;
+}
+
+bool IdbOrigin::holdsFront(uint64_t client, const std::string& name) const {
+    auto database = databases_.find(name);
+    return database != databases_.end() && !database->second.tickets.empty() &&
+           ownsTicket(client, database->second.tickets.front());
+}
+
 void IdbOrigin::dequeue(uint64_t client, uint64_t ticket) {
+    if (!ownsTicket(client, ticket)) return;
+    leave(client, ticket);
+    wakeOthers(client);
+}
+
+void IdbOrigin::leave(uint64_t client, uint64_t ticket) {
     auto it = tickets_.find(ticket);
     if (it == tickets_.end() || it->second.client != client) return;
     const std::string name = it->second.database;
     tickets_.erase(it);
+    if (auto owner = clients_.find(client); owner != clients_.end()) --owner->second.tickets;
     auto database = databases_.find(name);
     if (database != databases_.end()) {
         auto& queue = database->second.tickets;
         queue.erase(std::remove(queue.begin(), queue.end(), ticket), queue.end());
     }
     dropIfUnused(name);
-    wakeOthers(client);
 }
 
 uint64_t IdbOrigin::connect(uint64_t client, const std::string& name) {
-    if (!clients_.count(client)) return 0;
+    auto owner = clients_.find(client);
+    if (owner == clients_.end() || owner->second.connections >= limits_.connections) return 0;
+    ++owner->second.connections;
     databases_[name];
     const uint64_t id = nextId_++;
     Connection connection;
@@ -262,8 +326,14 @@ size_t IdbOrigin::otherConnections(const std::string& name, uint64_t connection)
 }
 
 size_t IdbOrigin::notify(uint64_t client, const std::string& name, uint64_t connection, double oldVersion, double newVersion) {
+    // What still waits there is out of date
+    notices_.erase(std::remove_if(notices_.begin(), notices_.end(),
+                                  [&](const Notice& n) {
+                                      return !n.notice.closed && n.database == name && n.notice.connection != connection;
+                                  }),
+                   notices_.end());
     size_t n = 0;
-    std::vector<uint64_t> toWake;
+    std::set<uint64_t> toWake;
     for (const auto& [id, open] : connections_) {
         if (id == connection || open.database != name || open.closing) continue;
         Notice notice;
@@ -273,7 +343,7 @@ size_t IdbOrigin::notify(uint64_t client, const std::string& name, uint64_t conn
         notice.notice.oldVersion = oldVersion;
         notice.notice.newVersion = newVersion;
         notices_.push_back(std::move(notice));
-        if (open.client != client) toWake.push_back(open.client);
+        if (open.client != client) toWake.insert(open.client);
         ++n;
     }
     for (uint64_t other : toWake) wake(other);
@@ -282,22 +352,29 @@ size_t IdbOrigin::notify(uint64_t client, const std::string& name, uint64_t conn
 
 std::vector<IdbNotice> IdbOrigin::takeNotices(uint64_t client) {
     std::vector<IdbNotice> mine;
-    std::vector<Notice> rest;
-    for (auto& notice : notices_) {
-        if (notice.client == client) mine.push_back(notice.notice);
-        else rest.push_back(std::move(notice));
+    for (Notice& notice : notices_) {
+        if (notice.client != client || notice.taken) continue;
+        notice.taken = true;
+        mine.push_back(notice.notice);
     }
-    const bool took = !mine.empty();
-    notices_ = std::move(rest);
-    // Whoever asked for the version change waits for these to be delivered
-    if (took) wakeOthers(client);
+    // Nobody waits for the news of a closed connection
+    notices_.erase(std::remove_if(notices_.begin(), notices_.end(), [](const Notice& n) { return n.taken && n.notice.closed; }),
+                   notices_.end());
     return mine;
+}
+
+void IdbOrigin::noticesDone(uint64_t client) {
+    const auto done = std::remove_if(notices_.begin(), notices_.end(), [client](const Notice& n) { return n.client == client && n.taken; });
+    if (done == notices_.end()) return;
+    notices_.erase(done, notices_.end());
+    // Whoever asked for the version change waits for this
+    wakeOthers(client);
 }
 
 size_t IdbOrigin::pendingNotices(const std::string& name) const {
     size_t n = 0;
     for (const auto& notice : notices_) {
-        if (notice.database == name) ++n;
+        if (!notice.notice.closed && notice.database == name) ++n;
     }
     return n;
 }
@@ -307,26 +384,37 @@ bool IdbOrigin::ownsConnection(uint64_t client, uint64_t connection) const {
     return it != connections_.end() && it->second.client == client;
 }
 
+std::string IdbOrigin::databaseOf(uint64_t connection) const {
+    auto it = connections_.find(connection);
+    return it == connections_.end() ? std::string() : it->second.database;
+}
+
 void IdbOrigin::setClosing(uint64_t client, uint64_t connection) {
     auto it = connections_.find(connection);
     if (it != connections_.end() && it->second.client == client) it->second.closing = true;
 }
 
 void IdbOrigin::close(uint64_t client, uint64_t connection) {
+    if (!ownsConnection(client, connection)) return;
+    drop(client, connection);
+    wakeOthers(client);
+}
+
+void IdbOrigin::drop(uint64_t client, uint64_t connection) {
     auto it = connections_.find(connection);
     if (it == connections_.end() || it->second.client != client) return;
     std::vector<uint64_t> ids;
     for (const auto& [id, tx] : transactions_) {
         if (tx.connection == connection) ids.push_back(id);
     }
-    for (uint64_t id : ids) abort(client, id);
+    for (uint64_t id : ids) finish(client, id, false);
     const std::string name = it->second.database;
-    connections_.erase(connection);
+    connections_.erase(it);
+    if (auto owner = clients_.find(client); owner != clients_.end()) --owner->second.connections;
     notices_.erase(std::remove_if(notices_.begin(), notices_.end(),
                                   [connection](const Notice& n) { return n.notice.connection == connection; }),
                    notices_.end());
     dropIfUnused(name);
-    wakeOthers(client);
 }
 
 bool IdbOrigin::deleteDatabase(uint64_t client, const std::string& name) {
@@ -341,6 +429,40 @@ bool IdbOrigin::deleteDatabase(uint64_t client, const std::string& name) {
     return true;
 }
 
+void IdbOrigin::clearAll() {
+    // (nothing is undone: what it would restore goes too)
+    transactions_.clear();
+    undoBytes_ = 0;
+    notices_.clear();
+    for (const auto& [id, connection] : connections_) {
+        Notice notice;
+        notice.client = connection.client;
+        notice.database = connection.database;
+        notice.notice.connection = id;
+        notice.notice.closed = true;
+        notices_.push_back(std::move(notice));
+    }
+    connections_.clear();
+    for (auto& [id, client] : clients_) client.connections = client.transactions = client.scopeBytes = 0;
+    std::vector<std::string> names;
+    for (auto& [name, database] : databases_) {
+        database.data = Data{};
+        names.push_back(name);
+    }
+    for (const std::string& name : names) dropIfUnused(name);
+    recount();
+
+    dirty_ = false;
+    failedSaves_ = 0;
+    nextSave_ = {};
+    if (!path_.empty()) {
+        zepra::os::remove(path_ + kBadSuffix);
+        if (!zepra::os::exists(path_) || zepra::os::remove(path_)) keepsFile_ = false;
+        else dirty_ = true;   // then it is written over
+    }
+    wakeOthers(0);
+}
+
 void IdbOrigin::dropIfUnused(const std::string& name) {
     auto it = databases_.find(name);
     if (it == databases_.end() || it->second.data.version > 0 || !it->second.tickets.empty()) return;
@@ -348,14 +470,31 @@ void IdbOrigin::dropIfUnused(const std::string& name) {
     databases_.erase(it);
 }
 
-void IdbOrigin::recount() {
-    size_t total = 0;
-    for (const auto& [name, database] : databases_) {
-        for (const auto& [storeName, store] : database.data.stores) {
-            for (const auto& [key, record] : store.records) total += key.size() + record.value.size();
+IdbOrigin::Bytes IdbOrigin::bytesOf(const std::string& name, const Data& data) {
+    Bytes bytes;
+    if (data.version > 0) bytes.inIndexes += name.size() + kObjectOverhead;
+    for (const auto& [storeName, store] : data.stores) {
+        bytes.inIndexes += storeName.size() + store.keyPath.size() + kObjectOverhead;
+        for (const auto& [key, record] : store.records) bytes.values += key.size() + record.value.size();
+        for (const auto& [indexName, index] : store.indexes) {
+            bytes.inIndexes += indexName.size() + index.keyPath.size() + kObjectOverhead;
+            for (const auto& [indexKey, key] : index.entries) bytes.inIndexes += indexKey.size() + key.size();
         }
     }
-    bytes_ = total;
+    return bytes;
+}
+
+void IdbOrigin::recount() {
+    bytes_ = indexBytes_ = 0;
+    for (const auto& [name, database] : databases_) {
+        const Bytes bytes = bytesOf(name, database.data);
+        bytes_ += bytes.values;
+        indexBytes_ += bytes.inIndexes;
+    }
+}
+
+bool IdbOrigin::roomForNames(size_t bytes) const {
+    return bytes <= limits_.indexBytes && indexBytes_ <= limits_.indexBytes - bytes;
 }
 
 // ----------------------------------------------------------------------------
@@ -427,7 +566,21 @@ uint64_t IdbOrigin::begin(uint64_t client, uint64_t connection, IdbMode mode, co
     auto open = connections_.find(connection);
     if (open == connections_.end() || open->second.client != client) return 0;
     auto database = databases_.find(open->second.database);
-    if (database == databases_.end()) return 0;
+    auto owner = clients_.find(client);
+    if (database == databases_.end() || owner == clients_.end()) return 0;
+    size_t scopeBytes = 0;
+    for (const std::string& name : scope) scopeBytes += name.size() + kScopeOverhead;
+    if (owner->second.transactions >= limits_.transactions || owner->second.scopeBytes + scopeBytes > limits_.scopeBytes) return 0;
+    size_t copied = 0;
+    if (mode == IdbMode::VersionChange) {
+        const Bytes bytes = bytesOf(database->first, database->second.data);
+        copied = bytes.values + bytes.inIndexes;
+        // (one copy there may always be: a full database could not be upgraded else)
+        if (copied && undoBytes_ && undoBytes_ + copied > limits_.undoBytes) return 0;
+        undoBytes_ += copied;
+    }
+    ++owner->second.transactions;
+    owner->second.scopeBytes += scopeBytes;
     const uint64_t id = nextId_++;
     Transaction tx;
     tx.client = client;
@@ -435,6 +588,8 @@ uint64_t IdbOrigin::begin(uint64_t client, uint64_t connection, IdbMode mode, co
     tx.database = open->second.database;
     tx.mode = mode;
     tx.scope.insert(scope.begin(), scope.end());
+    tx.scopeBytes = scopeBytes;
+    tx.undoBytes = copied;
     if (mode == IdbMode::VersionChange) tx.snapshot = std::make_unique<Data>(database->second.data);
     transactions_.emplace(id, std::move(tx));
     return id;
@@ -456,20 +611,40 @@ bool IdbOrigin::canStart(uint64_t client, uint64_t transaction) {
     return true;
 }
 
-void IdbOrigin::commit(uint64_t client, uint64_t transaction) { finish(client, transaction, true); }
+bool IdbOrigin::isStarted(uint64_t client, uint64_t transaction) const {
+    const Transaction* tx = live(client, transaction);
+    return tx && tx->started;
+}
 
-void IdbOrigin::abort(uint64_t client, uint64_t transaction) { finish(client, transaction, false); }
+bool IdbOrigin::hasTransactions(const std::string& name) const {
+    return std::any_of(transactions_.begin(), transactions_.end(), [&](const auto& entry) { return entry.second.database == name; });
+}
 
-void IdbOrigin::finish(uint64_t client, uint64_t transaction, bool commits) {
+bool IdbOrigin::commit(uint64_t client, uint64_t transaction) {
+    if (!finish(client, transaction, true)) return false;
+    wakeOthers(client);
+    return true;
+}
+
+void IdbOrigin::abort(uint64_t client, uint64_t transaction) {
+    if (finish(client, transaction, false)) wakeOthers(client);
+}
+
+bool IdbOrigin::finish(uint64_t client, uint64_t transaction, bool commits) {
     auto it = transactions_.find(transaction);
-    if (it == transactions_.end() || it->second.client != client) return;
+    if (it == transactions_.end() || it->second.client != client) return false;
     if (commits) {
         if (it->second.changed) dirty_ = true;
     } else {
         rollBack(it->second);
     }
+    undoBytes_ -= it->second.undoBytes;
+    if (auto owner = clients_.find(client); owner != clients_.end()) {
+        --owner->second.transactions;
+        owner->second.scopeBytes -= it->second.scopeBytes;
+    }
     transactions_.erase(it);
-    wakeOthers(client);
+    return true;
 }
 
 void IdbOrigin::rollBack(Transaction& tx) {
@@ -481,28 +656,18 @@ void IdbOrigin::rollBack(Transaction& tx) {
         recount();
         return;
     }
-    if (tx.undo.empty()) return;
     auto& stores = database->second.data.stores;
-    for (auto step = tx.undo.rbegin(); step != tx.undo.rend(); ++step) {
-        auto found = stores.find(step->store);
+    for (auto& [storeName, undo] : tx.undo) {
+        auto found = stores.find(storeName);
         if (found == stores.end()) continue;
         Store& store = found->second;
-        switch (step->kind) {
-            case Undo::Kind::Record:
-                removeRecord(store, step->key);
-                if (step->had) insertRecord(store, step->key, std::move(step->old));
-                break;
-            case Undo::Kind::Generator:
-                store.generator = step->generator;
-                break;
-            case Undo::Kind::Clear:
-                store.records = std::move(step->records);
-                rebuildIndexes(store);
-                break;
+        for (auto& [key, old] : undo.records) {
+            if (store.records.count(key)) takeRecord(store, key);
+            if (old) insertRecord(store, key, std::move(*old));
         }
+        if (undo.generator) store.generator = *undo.generator;
     }
     tx.undo.clear();
-    recount();
 }
 
 IdbOrigin::Store* IdbOrigin::storeOf(Transaction& tx, const std::string& name, bool writes) {
@@ -529,7 +694,13 @@ const IdbOrigin::Store* IdbOrigin::storeOf(const Transaction& tx, const std::str
 bool IdbOrigin::setVersion(uint64_t client, uint64_t transaction, double version) {
     Transaction* tx = upgrade(client, transaction);
     if (!tx || !(version >= 1)) return false;
-    databases_[tx->database].data.version = version;
+    Data& data = databases_[tx->database].data;
+    if (!(data.version > 0)) {
+        const size_t bytes = tx->database.size() + kObjectOverhead;
+        if (!roomForNames(bytes)) return false;
+        indexBytes_ += bytes;
+    }
+    data.version = version;
     tx->changed = true;
     return true;
 }
@@ -538,7 +709,9 @@ bool IdbOrigin::createStore(uint64_t client, uint64_t transaction, const std::st
     Transaction* tx = upgrade(client, transaction);
     if (!tx) return false;
     auto& stores = databases_[tx->database].data.stores;
-    if (stores.count(name)) return false;
+    const size_t bytes = name.size() + keyPath.size() + kObjectOverhead;
+    if (stores.count(name) || stores.size() >= limits_.stores || !roomForNames(bytes)) return false;
+    indexBytes_ += bytes;
     Store store;
     store.keyPath = keyPath;
     store.autoIncrement = autoIncrement;
@@ -560,7 +733,8 @@ bool IdbOrigin::renameStore(uint64_t client, uint64_t transaction, const std::st
     Transaction* tx = upgrade(client, transaction);
     if (!tx) return false;
     auto& stores = databases_[tx->database].data.stores;
-    if (!stores.count(from) || stores.count(to)) return false;
+    if (!stores.count(from) || stores.count(to) || !roomForNames(to.size())) return false;
+    indexBytes_ = indexBytes_ + to.size() - from.size();
     auto node = stores.extract(from);
     node.key() = to;
     stores.insert(std::move(node));
@@ -572,7 +746,10 @@ bool IdbOrigin::createIndex(uint64_t client, uint64_t transaction, const std::st
                             const std::string& keyPath, bool unique, bool multiEntry) {
     Transaction* tx = upgrade(client, transaction);
     Store* target = tx ? storeOf(*tx, store, true) : nullptr;
-    if (!target || target->indexes.count(name)) return false;
+    if (!target || target->indexes.count(name) || target->indexes.size() >= limits_.indexes) return false;
+    const size_t bytes = name.size() + keyPath.size() + kObjectOverhead;
+    if (!roomForNames(bytes)) return false;
+    indexBytes_ += bytes;
     Index index;
     index.id = nextId_++;
     index.keyPath = keyPath;
@@ -590,6 +767,8 @@ bool IdbOrigin::deleteIndex(uint64_t client, uint64_t transaction, const std::st
     auto it = target->indexes.find(name);
     if (it == target->indexes.end()) return false;
     const uint64_t id = it->second.id;
+    indexBytes_ -= name.size() + it->second.keyPath.size() + kObjectOverhead;
+    for (const auto& [indexKey, key] : it->second.entries) indexBytes_ -= indexKey.size() + key.size();
     target->indexes.erase(it);
     for (auto& [key, record] : target->records) {
         auto& keys = record.indexKeys;
@@ -603,7 +782,8 @@ bool IdbOrigin::deleteIndex(uint64_t client, uint64_t transaction, const std::st
 bool IdbOrigin::renameIndex(uint64_t client, uint64_t transaction, const std::string& store, const std::string& from, const std::string& to) {
     Transaction* tx = upgrade(client, transaction);
     Store* target = tx ? storeOf(*tx, store, true) : nullptr;
-    if (!target || !target->indexes.count(from) || target->indexes.count(to)) return false;
+    if (!target || !target->indexes.count(from) || target->indexes.count(to) || !roomForNames(to.size())) return false;
+    indexBytes_ = indexBytes_ + to.size() - from.size();
     auto node = target->indexes.extract(from);
     node.key() = to;
     target->indexes.insert(std::move(node));
@@ -625,7 +805,13 @@ IdbPut IdbOrigin::addIndexKey(uint64_t client, uint64_t transaction, const std::
             if (entry->second != primaryKey) return IdbPut::NotUnique;
         }
     }
-    if (into.entries.emplace(key, primaryKey).second) record->second.indexKeys.emplace_back(into.id, key);
+    if (!into.entries.count(Entry(key, primaryKey))) {
+        const size_t bytes = key.size() + primaryKey.size();
+        if (!roomForNames(bytes)) return IdbPut::QuotaExceeded;
+        indexBytes_ += bytes;
+        into.entries.emplace(key, primaryKey);
+        record->second.indexKeys.emplace_back(into.id, key);
+    }
     tx->changed = true;
     return IdbPut::Stored;
 }
@@ -636,30 +822,41 @@ IdbPut IdbOrigin::addIndexKey(uint64_t client, uint64_t transaction, const std::
 
 void IdbOrigin::insertRecord(Store& store, const std::string& key, Record record) {
     for (const auto& [id, indexKey] : record.indexKeys) {
-        if (Index* index = store.indexById(id)) index->entries.emplace(indexKey, key);
+        Index* index = store.indexById(id);
+        if (index && index->entries.emplace(indexKey, key).second) indexBytes_ += indexKey.size() + key.size();
     }
     bytes_ += key.size() + record.value.size();
     store.records[key] = std::move(record);
 }
 
-void IdbOrigin::removeRecord(Store& store, const std::string& key) {
-    auto it = store.records.find(key);
-    if (it == store.records.end()) return;
-    for (const auto& [id, indexKey] : it->second.indexKeys) {
-        if (Index* index = store.indexById(id)) index->entries.erase(Entry(indexKey, key));
+IdbOrigin::Record IdbOrigin::takeRecord(Store& store, const std::string& key) {
+    auto node = store.records.extract(key);
+    Record record = std::move(node.mapped());
+    for (const auto& [id, indexKey] : record.indexKeys) {
+        Index* index = store.indexById(id);
+        if (index && index->entries.erase(Entry(indexKey, key)) > 0) indexBytes_ -= indexKey.size() + key.size();
     }
-    const size_t size = key.size() + it->second.value.size();
-    bytes_ = bytes_ > size ? bytes_ - size : 0;
-    store.records.erase(it);
+    bytes_ -= key.size() + record.value.size();
+    return record;
 }
 
-void IdbOrigin::rebuildIndexes(Store& store) {
-    for (auto& [name, index] : store.indexes) index.entries.clear();
-    for (const auto& [key, record] : store.records) {
-        for (const auto& [id, indexKey] : record.indexKeys) {
-            if (Index* index = store.indexById(id)) index->entries.emplace(indexKey, key);
-        }
+void IdbOrigin::removeRecord(Transaction& tx, const std::string& storeName, Store& store, const std::string& key) {
+    if (!store.records.count(key)) return;
+    Record old = takeRecord(store, key);
+    if (tx.mode == IdbMode::VersionChange) return;
+    // Only what the transaction found is kept, so that this holds no more
+    // than the database did
+    const size_t bytes = undoBytesOf(key, old);
+    if (tx.undo[storeName].records.try_emplace(key, std::move(old)).second) {
+        tx.undoBytes += bytes;
+        undoBytes_ += bytes;
     }
+}
+
+size_t IdbOrigin::undoBytesOf(const std::string& key, const Record& record) {
+    size_t bytes = key.size() + record.value.size();
+    for (const auto& [id, indexKey] : record.indexKeys) bytes += indexKey.size() + key.size();
+    return bytes;
 }
 
 IdbPut IdbOrigin::put(uint64_t client, uint64_t transaction, const std::string& store, const std::string& key, const std::string& value,
@@ -683,22 +880,37 @@ IdbPut IdbOrigin::put(uint64_t client, uint64_t transaction, const std::string& 
         }
         keys.emplace_back(index.id, indexKey);
     }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
-    const size_t oldBytes = existing != target->records.end() ? key.size() + existing->second.value.size() : 0;
+    const bool had = existing != target->records.end();
+    const size_t oldBytes = had ? key.size() + existing->second.value.size() : 0;
     const size_t newBytes = key.size() + value.size();
     const size_t others = bytes_ > oldBytes ? bytes_ - oldBytes : 0;
-    if (newBytes > oldBytes && others + newBytes > quota_) return IdbPut::QuotaExceeded;
+    if (newBytes > oldBytes && others + newBytes > limits_.bytes) return IdbPut::QuotaExceeded;
+
+    size_t oldIndexBytes = 0, newIndexBytes = 0;
+    if (had) {
+        for (const auto& [id, indexKey] : existing->second.indexKeys) {
+            if (target->indexById(id)) oldIndexBytes += indexKey.size() + key.size();
+        }
+    }
+    for (const auto& [id, indexKey] : keys) newIndexBytes += indexKey.size() + key.size();
+    if (newIndexBytes > oldIndexBytes && !roomForNames(newIndexBytes - oldIndexBytes)) return IdbPut::QuotaExceeded;
 
     if (tx->mode != IdbMode::VersionChange) {
-        Undo step;
-        step.kind = Undo::Kind::Record;
-        step.store = store;
-        step.key = key;
-        step.had = existing != target->records.end();
-        if (step.had) step.old = existing->second;
-        tx->undo.push_back(std::move(step));
+        auto undone = tx->undo.find(store);
+        if (undone == tx->undo.end() || !undone->second.records.count(key)) {
+            const size_t undoBytes = had ? undoBytesOf(key, existing->second) : key.size() + kUndoOverhead;
+            if (undoBytes_ + undoBytes > limits_.undoBytes) return IdbPut::QuotaExceeded;
+            if (!had) {
+                tx->undo[store].records.emplace(key, std::nullopt);
+                tx->undoBytes += undoBytes;
+                undoBytes_ += undoBytes;
+            }
+        }
     }
-    removeRecord(*target, key);
+    removeRecord(*tx, store, *target, key);
     Record record;
     record.value = value;
     record.indexKeys = std::move(keys);
@@ -802,35 +1014,56 @@ std::optional<IdbFound> IdbOrigin::seek(uint64_t client, uint64_t transaction, c
 std::optional<std::vector<std::string>> IdbOrigin::getAll(uint64_t client, uint64_t transaction, const std::string& store,
                                                           const std::string& index, const IdbRange& range, size_t count,
                                                           bool keys) const {
+    auto page = getSome(client, transaction, store, index, range, {}, {}, count, keys, std::numeric_limits<size_t>::max());
+    if (!page) return std::nullopt;
+    return std::move(page->items);
+}
+
+std::optional<IdbPage> IdbOrigin::getSome(uint64_t client, uint64_t transaction, const std::string& store, const std::string& index,
+                                          const IdbRange& range, const std::string& positionKey, const std::string& positionPrimary,
+                                          size_t count, bool keys, size_t budget) const {
     const Transaction* tx = live(client, transaction);
     const Store* source = tx ? storeOf(*tx, store) : nullptr;
     if (!source) return std::nullopt;
-    std::vector<std::string> out;
-    if (index.empty()) {
-        auto at = range.lower.empty() ? source->records.begin()
-                                      : range.lowerOpen ? source->records.upper_bound(range.lower)
-                                                        : source->records.lower_bound(range.lower);
-        for (; at != source->records.end() && !aboveRange(range, at->first); ++at) {
-            out.push_back(keys ? at->first : at->second.value);
-            if (count != 0 && out.size() >= count) break;
+    IdbPage page;
+    size_t used = 0;
+    // False once the page is full; then `key` and `primary` are for the next one
+    auto take = [&](const std::string& item, const std::string& key, const std::string& primary) {
+        if (count != 0 && page.items.size() >= count) return false;
+        const size_t bytes = item.size() + sizeof(std::string);
+        if (!page.items.empty() && (used >= budget || bytes > budget - used)) {
+            page.more = true;
+            return false;
         }
-        return out;
+        used += bytes;
+        page.items.push_back(item);
+        page.lastKey = key;
+        page.lastPrimary = primary;
+        return true;
+    };
+    if (index.empty()) {
+        std::string from = range.lowerOpen && !range.lower.empty() ? justAfter(range.lower) : range.lower;
+        if (!positionKey.empty()) from = std::max(from, justAfter(positionKey));
+        for (auto at = source->records.lower_bound(from); at != source->records.end() && !aboveRange(range, at->first); ++at) {
+            if (!take(keys ? at->first : at->second.value, at->first, at->first)) break;
+        }
+        return page;
     }
     auto named = source->indexes.find(index);
     if (named == source->indexes.end()) return std::nullopt;
     const auto& entries = named->second.entries;
-    auto at = range.lower.empty() ? entries.begin()
-                                  : entries.lower_bound(Entry(range.lowerOpen ? justAfter(range.lower) : range.lower, std::string()));
-    for (; at != entries.end() && !aboveRange(range, at->first); ++at) {
-        if (keys) {
-            out.push_back(at->second);
-        } else {
+    Entry from(range.lowerOpen && !range.lower.empty() ? justAfter(range.lower) : range.lower, std::string());
+    if (!positionKey.empty()) from = std::max(from, Entry(positionKey, justAfter(positionPrimary)));
+    static const std::string kNothing;
+    for (auto at = entries.lower_bound(from); at != entries.end() && !aboveRange(range, at->first); ++at) {
+        const std::string* item = &at->second;
+        if (!keys) {
             auto record = source->records.find(at->second);
-            out.push_back(record == source->records.end() ? std::string() : record->second.value);
+            item = record == source->records.end() ? &kNothing : &record->second.value;
         }
-        if (count != 0 && out.size() >= count) break;
+        if (!take(*item, at->first, at->second)) break;
     }
-    return out;
+    return page;
 }
 
 size_t IdbOrigin::count(uint64_t client, uint64_t transaction, const std::string& store, const std::string& index,
@@ -864,18 +1097,7 @@ bool IdbOrigin::remove(uint64_t client, uint64_t transaction, const std::string&
                                   : range.lowerOpen ? target->records.upper_bound(range.lower)
                                                     : target->records.lower_bound(range.lower);
     for (; at != target->records.end() && !aboveRange(range, at->first); ++at) keys.push_back(at->first);
-    for (const std::string& key : keys) {
-        if (tx->mode != IdbMode::VersionChange) {
-            Undo step;
-            step.kind = Undo::Kind::Record;
-            step.store = store;
-            step.key = key;
-            step.had = true;
-            step.old = target->records[key];
-            tx->undo.push_back(std::move(step));
-        }
-        removeRecord(*target, key);
-    }
+    for (const std::string& key : keys) removeRecord(*tx, store, *target, key);
     if (!keys.empty()) tx->changed = true;
     return true;
 }
@@ -885,18 +1107,18 @@ bool IdbOrigin::clear(uint64_t client, uint64_t transaction, const std::string& 
     Store* target = tx ? storeOf(*tx, store, true) : nullptr;
     if (!target) return false;
     if (target->records.empty()) return true;
-    size_t size = 0;
-    for (const auto& [key, record] : target->records) size += key.size() + record.value.size();
-    bytes_ = bytes_ > size ? bytes_ - size : 0;
-    for (auto& [name, index] : target->indexes) index.entries.clear();
-    if (tx->mode != IdbMode::VersionChange) {
-        Undo step;
-        step.kind = Undo::Kind::Clear;
-        step.store = store;
-        step.records = std::move(target->records);
-        tx->undo.push_back(std::move(step));
+    if (tx->mode == IdbMode::VersionChange) {
+        for (const auto& [key, record] : target->records) bytes_ -= key.size() + record.value.size();
+        for (auto& [name, index] : target->indexes) {
+            for (const auto& [indexKey, key] : index.entries) indexBytes_ -= indexKey.size() + key.size();
+            index.entries.clear();
+        }
+        target->records.clear();
     }
-    target->records.clear();
+    while (!target->records.empty()) {
+        const std::string key = target->records.begin()->first;
+        removeRecord(*tx, store, *target, key);
+    }
     tx->changed = true;
     return true;
 }
@@ -912,11 +1134,8 @@ void IdbOrigin::setGenerator(uint64_t client, uint64_t transaction, const std::s
     Store* target = tx ? storeOf(*tx, store, true) : nullptr;
     if (!target || !(next >= 1)) return;
     if (tx->mode != IdbMode::VersionChange) {
-        Undo step;
-        step.kind = Undo::Kind::Generator;
-        step.store = store;
-        step.generator = target->generator;
-        tx->undo.push_back(std::move(step));
+        Undo& undo = tx->undo[store];
+        if (!undo.generator) undo.generator = target->generator;
     }
     target->generator = next;
     tx->changed = true;
@@ -1017,7 +1236,7 @@ bool IdbOrigin::deserialize(const std::string& bytes) {
                 }
                 store.records.emplace(std::move(key), std::move(record));
             }
-            rebuildIndexes(store);
+            store.rebuildIndexes();
             data.stores.emplace(std::move(storeName), std::move(store));
         }
         loaded.emplace(std::move(name), std::move(data));
@@ -1047,8 +1266,11 @@ void IdbOrigin::abortUncommitted() {
     for (const auto& [id, tx] : transactions_) {
         if (tx.changed) changed.emplace_back(tx.client, id);
     }
-    // The newest first: each undoes its own changes on top of the older ones'
-    for (auto it = changed.rbegin(); it != changed.rend(); ++it) abort(it->first, it->second);
+    for (const auto& [client, transaction] : changed) abort(client, transaction);
+}
+
+bool IdbOrigin::saveDue(bool force) const {
+    return dirty_ && !path_.empty() && !keepsFile_ && (force || Clock::now() >= nextSave_);
 }
 
 bool IdbOrigin::save() {
@@ -1056,60 +1278,115 @@ bool IdbOrigin::save() {
         dirty_ = false;
         return true;
     }
+    if (keepsFile_) return false;
+    const auto start = Clock::now();
     // The folder is made for the user only, and so is the file: other local
     // accounts must not see site data
     const size_t slash = path_.rfind('/');
     if (slash != std::string::npos && slash > 0) zepra::os::createDirectories(path_.substr(0, slash));
     // Written beside the file, flushed to disk and renamed over it in one
     // step: a crash mid-write leaves the old file
-    if (!zepra::os::writeFileAtomic(path_, serialize())) return false;
+    if (!zepra::os::writeFileAtomic(path_, serialize())) {
+        nextSave_ = Clock::now() + std::chrono::seconds(failedSaves_ > 5 ? 60 : 1 << failedSaves_);
+        ++failedSaves_;
+        return false;
+    }
     dirty_ = false;
-    lastSave_ = Clock::now();
+    failedSaves_ = 0;
+    const auto end = Clock::now();
+    nextSave_ = end + idbPauseAfterSave(end - start);
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// The process-wide origins
+// The origins that pages share
 // ----------------------------------------------------------------------------
 
-void setIndexedDbDirectory(const std::string& directory) {
-    flushIndexedDb(true);
-    registry().directory = directory;
-    registry().origins.clear();
+Clock::duration idbPauseAfterSave(Clock::duration took) {
+    return std::max<Clock::duration>(std::chrono::seconds(1), 10 * took);
 }
 
-std::shared_ptr<IdbOrigin> idbOriginFor(const std::string& origin) {
-    if (origin.empty()) return std::make_shared<IdbOrigin>();
-    auto& origins = registry().origins;
-    auto it = origins.find(origin);
-    if (it != origins.end()) return it->second;
-    std::string path;
-    if (!registry().directory.empty()) path = zepra::os::joinPath(registry().directory, fileNameFor(origin));
-    auto made = std::make_shared<IdbOrigin>(std::move(path));
-    origins.emplace(origin, made);
+std::string IdbOrigins::pathOf(const std::string& key) const {
+    if (directory_.empty()) return {};
+    const std::string name = escaped(key);
+    std::string path = zepra::os::joinPath(directory_, name + ".indexeddb");
+    // (a name that is only a little too long may have been written in full)
+    if (name.size() > kMaxFileName && !zepra::os::exists(path)) {
+        path = zepra::os::joinPath(directory_, shortened(name, key) + ".indexeddb");
+    }
+    return path;
+}
+
+void IdbOrigins::setDirectory(const std::string& directory) {
+    flush(true);
+    directory_ = directory;
+    origins_.clear();
+}
+
+std::shared_ptr<IdbOrigin> IdbOrigins::origin(const std::string& key) {
+    if (key.empty()) return std::make_shared<IdbOrigin>();
+    auto it = origins_.find(key);
+    if (it != origins_.end()) return it->second;
+    auto made = std::make_shared<IdbOrigin>(pathOf(key));
+    origins_.emplace(key, made);
     return made;
 }
 
-void flushIndexedDb(bool force) {
-    auto& origins = registry().origins;
-    const auto now = Clock::now();
-    for (auto it = origins.begin(); it != origins.end();) {
-        IdbOrigin& origin = *it->second;
-        const bool due = origin.dirty() && !registry().directory.empty() &&
-                         (force || now - origin.lastSave() >= std::chrono::seconds(1));
-        if (due && force) origin.abortUncommitted();
-        if (due && !origin.hasUncommittedChanges()) {
-            if (!origin.save()) std::cerr << "[IndexedDB] could not write the databases of " << it->first << std::endl;
+void IdbOrigins::flush(bool force) {
+    // The keys first: undoing a transaction wakes pages
+    std::vector<std::string> keys;
+    for (const auto& [key, origin] : origins_) {
+        if (origin->dirty() || !origin->hasClients()) keys.push_back(key);
+    }
+    for (const std::string& key : keys) {
+        auto it = origins_.find(key);
+        if (it == origins_.end()) continue;
+        const std::shared_ptr<IdbOrigin> origin = it->second;
+        if (origin->saveDue(force)) {
+            if (force) origin->abortUncommitted();
+            if (!origin->hasUncommittedChanges() && !origin->save()) {
+                std::cerr << "[IndexedDB] could not write the databases of " << key << std::endl;
+            }
         }
         // What no page uses and the disk has is read again when a page asks
-        const bool kept = !registry().directory.empty() && !origin.dirty();
-        if (kept && !origin.hasClients() && it->second.use_count() == 1) it = origins.erase(it);
-        else ++it;
+        // (2: the map's and the one here)
+        const bool kept = directory_.empty() ? origin->isEmpty() : !origin->dirty();
+        it = origins_.find(key);
+        if (kept && it != origins_.end() && !origin->hasClients() && origin.use_count() == 2) origins_.erase(it);
     }
 }
 
-void resetIndexedDbForTesting() {
-    registry().origins.clear();
+std::shared_ptr<IdbOrigin> IdbOrigins::existing(const std::string& key) {
+    if (key.empty()) return nullptr;
+    if (auto it = origins_.find(key); it != origins_.end()) return it->second;
+    const std::string path = pathOf(key);
+    return path.empty() || !zepra::os::exists(path) ? nullptr : origin(key);
+}
+
+size_t IdbOrigins::usage(const std::string& key) {
+    const std::shared_ptr<IdbOrigin> found = existing(key);
+    return found ? found->usedBytes() : 0;
+}
+
+bool IdbOrigins::hasDatabases(const std::string& key) {
+    const std::shared_ptr<IdbOrigin> found = existing(key);
+    return found && found->indexBytes() > 0;   // (the name of each is counted there)
+}
+
+void IdbOrigins::clear(const std::string& key) {
+    if (key.empty()) return;
+    auto it = origins_.find(key);
+    if (it != origins_.end()) {
+        const std::shared_ptr<IdbOrigin> origin = it->second;
+        origin->clearAll();
+        return;
+    }
+    const std::string path = pathOf(key);
+    if (path.empty()) return;
+    zepra::os::remove(path);
+    zepra::os::remove(path + kBadSuffix);
+    // (one that was put aside under its whole long name)
+    zepra::os::remove(zepra::os::joinPath(directory_, escaped(key) + ".indexeddb" + kBadSuffix));
 }
 
 } // namespace Zepra::WebCore

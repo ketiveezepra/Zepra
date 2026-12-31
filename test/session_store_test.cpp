@@ -148,6 +148,22 @@ TEST(ClosedTabs, NewestComesBackFirstWithItsStacks) {
     EXPECT_FALSE(closed.pop());
 }
 
+// The user cleared the data of a site: a tab of it comes back without any
+TEST(ClosedTabs, ForgetTheSessionStorageOfASite) {
+    SS::ClosedTabs closed;
+    for (const char* site : {"https://a.test", "https://b.test"}) {
+        SS::ClosedTab tab;
+        tab.page = {std::string(site) + "/", site, 0};
+        tab.storageKey = site;
+        tab.sessionStorage = "kept";
+        ASSERT_TRUE(closed.push(tab));
+    }
+    closed.forgetSessionStorage("https://a.test");
+    ASSERT_EQ(closed.size(), 2u);
+    EXPECT_EQ(closed.pop()->sessionStorage, "kept");
+    EXPECT_EQ(closed.pop()->sessionStorage, "");
+}
+
 TEST(ClosedTabs, ListsAndTakesOneFromTheMiddle) {
     SS::ClosedTabs closed;
     for (const char* url : {"https://a.example/", "https://b.example/", "https://c.example/"}) {

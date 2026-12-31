@@ -105,6 +105,7 @@ FrameRecord FrameRecord::forDocument(int pageId, int tabId, const std::string& u
     record.pageId = pageId;
     record.tabId = tabId;
     record.documentUrl = url;
+    record.opaqueOrigin = opaqueOrigin;
     if (!opaqueOrigin) record.origin = Sec::originOf(url);
     record.cookieInitiator = cookieInitiator;
     return record;
@@ -217,18 +218,24 @@ void FrameRegistry::addFramePolicies(FrameToken token, const FramePolicy::Conten
 }
 
 void FrameRegistry::revoke(FrameToken token) {
-    std::function<void(FrameToken)> listener;
+    std::vector<std::function<void(FrameToken)>> listeners;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (records_.erase(token.value()) == 0) return;
-        listener = revoked_;
+        for (const auto& [id, listener] : listeners_) listeners.push_back(listener);
     }
-    if (listener) listener(token);
+    for (const auto& listener : listeners) listener(token);
 }
 
-void FrameRegistry::onRevoked(std::function<void(FrameToken)> listener) {
+uint64_t FrameRegistry::onRevoked(std::function<void(FrameToken)> listener) {
     std::lock_guard<std::mutex> lock(mutex_);
-    revoked_ = std::move(listener);
+    listeners_.emplace(nextListener_, std::move(listener));
+    return nextListener_++;
+}
+
+void FrameRegistry::dropListener(uint64_t listener) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    listeners_.erase(listener);
 }
 
 std::optional<FrameRecord> FrameRegistry::lookup(FrameToken token) const {

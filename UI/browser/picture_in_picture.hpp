@@ -83,7 +83,8 @@ constexpr double kBackgroundTimersMs = 1000;
 struct BackgroundPageClock { double stepAt = 0, timersAt = 0; };
 static std::unordered_map<int, BackgroundPageClock> g_backgroundPages;
 
-/// Whether a background tab's page runs now and then (it plays, or is in a window)
+/// Whether a background tab's page runs now and then (it plays, is in a window,
+/// or another page changed the storage they share)
 static bool backgroundPageRuns(const Tab& tab, bool* inPip = nullptr) {
     if (tab.id == g_activeTabId || !tab.scriptContext || !tab.document || scriptPausedIn(tab.id)) return false;
     std::vector<Zepra::WebCore::MediaRegistry*> pages = frameMedia(tab.id);
@@ -94,7 +95,7 @@ static bool backgroundPageRuns(const Tab& tab, bool* inPip = nullptr) {
         playing = playing || media->playing();
     }
     if (inPip) *inPip = pip;
-    return pip || playing;
+    return pip || playing || (!tab.scriptContext->scriptsHeld() && storageBroker().newsWaitsFor(tab.id));
 }
 
 static void stepBackgroundPages() {
@@ -107,7 +108,9 @@ static void stepBackgroundPages() {
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         bool pip = false;
         if (!backgroundPageRuns(g_tabs[i], &pip)) {
-            g_backgroundPages.erase(g_tabs[i].id);
+            // (until its next turn is due: news that keeps coming does not make it run more often)
+            const auto clock = g_backgroundPages.find(g_tabs[i].id);
+            if (clock != g_backgroundPages.end() && now >= clock->second.stepAt) g_backgroundPages.erase(clock);
             continue;
         }
         BackgroundPageClock& clock = g_backgroundPages[g_tabs[i].id];

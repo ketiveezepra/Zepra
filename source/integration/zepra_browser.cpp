@@ -97,8 +97,6 @@
 #include "../UI/browser/media_controls.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
-#include "scripting/indexeddb_store.hpp"
-#include "scripting/platform_apis_hub.hpp"
 #include "nxmedia/media_element.h"
 #include "networking/cookie_manager.hpp"
 #include "networking/site.hpp"
@@ -138,7 +136,11 @@
 #include "broker/cookie_broker.hpp"
 #include "broker/document_broker.hpp"
 #include "broker/frame_registry.hpp"
+#include "broker/idb_broker.hpp"
 #include "broker/net_broker.hpp"
+#include "broker/platform_broker.hpp"
+#include "broker/storage_broker.hpp"
+#include "broker/storage_key.hpp"
 #include "broker/stream_broker.hpp"
 #include "joint_history.hpp"
 #include "scripting/frame_host.hpp"
@@ -463,12 +465,8 @@ struct Tab {
     struct Unloaded {
         std::string url;
         float scrollY = 0;
-        std::string storageOrigin;
-        std::string sessionStorage;   // StorageArea::serialize()
     };
     std::optional<Unloaded> unloaded;
-    /// The tab's sessionStorage by origin, for all pages it shows
-    std::unordered_map<std::string, std::shared_ptr<Zepra::WebCore::StorageArea>> sessionAreas;
     float scrollTo = 0;          // scroll here once the page is tall enough...
     float scrollFrom = 0;        // ...unless it has moved from here
     double scrollToUntilMs = 0;  // ...or as far as it goes by then
@@ -3008,6 +3006,10 @@ static void startPageScripts(int pageId, PageLoad& load) {
     // Initialize ScriptContext and execute inline <script> tags
     forgetMediaOfPage();   // the old page's players go with its context
     g_scriptContext = std::make_unique<ScriptContext>();
+    // The document these scripts are of, whatever the tab shows when what
+    // they ask for is done: the broker knows it by its token and judges by it
+    const FrameToken token = load.token;
+    g_scriptContext->setPageServices(servicesOf(token));
     connectFrameScripts();
     
     // Route console output to this page's tab (by id: g_tabs reallocates as tabs open)
@@ -3059,9 +3061,6 @@ static void startPageScripts(int pageId, PageLoad& load) {
     // as the page's script context holds this handler: a request still
     // queued when the page goes (closed, navigated, asleep) is not sent.
     auto pageAlive = std::make_shared<char>(0);
-    // The document these scripts are of, whatever the tab shows when their
-    // requests run: the broker knows it by its token and judges them by it
-    const FrameToken token = load.token;
     g_scriptContext->setFetchHandler(
         [pageId, pageAlive, token, fetchPageUrl = g_currentUrl](const Zepra::WebCore::FetchRequest& asked,
                                                                 Zepra::WebCore::FetchDone done) {
@@ -3164,17 +3163,17 @@ static void startPageScripts(int pageId, PageLoad& load) {
 
     // location.href = ..., assign/replace/reload load once the script task is
     // over; a fragment change or history.pushState only changes the address
-    g_scriptContext->setNavigationHandler([pageId, documentId, framed, pageTabId,
+    g_scriptContext->setNavigationHandler([pageId, documentId, framed, pageTabId, token,
                                            pageUrl = g_currentUrl](const Zepra::WebCore::NavigationRequest& request) {
         if (noteFrameNavigation(pageId, documentId, request) || framed) return;   // a frame's, also one that is gone
         if (request.kind == Zepra::WebCore::NavigationKind::SameDocument) {
-            if (pageTabId != frontTabId()) return;
-            PageScope page(0);   // (a script of a frame may be the one that asks)
             // pushState stays within the page's origin (the bindings check it too)
             if (!ZepraBrowser::Security::sameOrigin(pageUrl, request.url)) return;
+            frameRegistry().setDocumentUrl(token, request.url);   // (of a tab behind, too)
+            if (pageTabId != frontTabId()) return;
+            PageScope page(0);   // (a script of a frame may be the one that asks)
             if (nextPageWaits(pageTabId)) return;   // the address is the next page's already
             g_currentUrl = request.url;
-            documentUrlChanged();
             g_displayUrl = getDisplayUrl(request.url);
             if (!g_addressFocused) g_addressInput = g_displayUrl;
             for (Tab& tab : g_tabs) {
@@ -3208,7 +3207,7 @@ static void startPageScripts(int pageId, PageLoad& load) {
     g_scriptContext->setPageUrl(framed ? frameDocumentUrl() : g_currentUrl);
     connectPageHistory();
 
-    // An unloaded tab that comes back: its session storage and scroll position
+    // An unloaded tab that comes back: its scroll position
     for (Tab& tab : g_tabs) {
         if (tab.id != pageId) continue;
         tab.pageTookTyping = false;
@@ -3218,12 +3217,6 @@ static void startPageScripts(int pageId, PageLoad& load) {
         tab.userActed = load.userActed;
         tab.scrollTo = tab.scrollFrom = 0;
         if (tab.unloaded && tab.unloaded->url == load.url) {
-            if (auto* area = g_scriptContext->sessionStorageArea();
-                area && tab.unloaded->storageOrigin == g_scriptContext->storageOrigin()) {
-                if (auto saved = Zepra::WebCore::StorageArea::deserialize(tab.unloaded->sessionStorage)) {
-                    *area = std::move(*saved);
-                }
-            }
             tab.scrollY = 0;
             tab.scrollTo = tab.unloaded->scrollY;
             tab.scrollToUntilMs = steadyMs() + 10000;
@@ -6111,6 +6104,9 @@ static ZepraBrowser::DevTools::Page devToolsPage() {
     page.css = g_cssEngine.get();
     page.layoutRoot = g_layoutRoot.get();
     page.script = g_scriptContext.get();
+    page.storage = &storageBroker();
+    page.token = pageToken();
+    if (const auto record = frameRegistry().lookup(page.token)) page.storageKey = Broker::storageKeyOf(*record);
     page.domVersion = Zepra::WebCore::domMutationVersion();
     for (Tab& t : g_tabs) {
         if (t.id == g_activeTabId) {
@@ -6824,6 +6820,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/customize_panel.hpp"
 #include "../UI/browser/packs_ui.hpp"
 #include "../UI/browser/page_text_selection.hpp"
+static void forgetClosedSessions(const std::string& storageKey);   // (the closed tabs come later)
 #include "../UI/browser/page_frames.hpp"
 #include "../UI/browser/page_history.hpp"
 #include "../UI/browser/keyboard_focus.hpp"
@@ -7063,23 +7060,12 @@ static void freeClosedPages() {
 // Background tabs not used for a while (sooner when the system runs low on
 // memory) give up their page, unless it holds something a reload would lose
 // (tab_unload.hpp). Selecting the tab loads it again (Tab::unloaded).
-static Tab::Unloaded pageToReload(const Tab& tab, ScriptContext* scripts) {
-    Tab::Unloaded keep;
-    keep.url = tab.url;
-    keep.scrollY = tab.scrollY;
-    if (scripts) {
-        keep.storageOrigin = scripts->storageOrigin();
-        if (auto* area = scripts->sessionStorageArea(); area && area->length() > 0) {
-            keep.sessionStorage = area->serialize();
-        }
-    }
-    return keep;
-}
+static Tab::Unloaded pageToReload(const Tab& tab) { return {tab.url, tab.scrollY}; }
 
 static void unloadTab(Tab& tab) {
     ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
     ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
-    tab.unloaded = pageToReload(tab, tab.scriptContext.get());
+    tab.unloaded = pageToReload(tab);
     keepOwnEntries(tab);
     tab.pendingLoad = true;
     tab.pendingUrl = tab.url;
@@ -7525,9 +7511,9 @@ void render() {
     pumpPageFonts();
     if (!pageScriptPaused()) fireLinkEvents();
     // localStorage changes reach the disk (at most once a second per origin)
-    Zepra::WebCore::flushLocalStorage();
+    storageBroker().flush();
     // and so do committed indexedDB transactions
-    Zepra::WebCore::flushIndexedDb();
+    idbBroker().flush();
     freeClosedPages();
     returnFreedMemory();
     // Cookies and HSTS hosts that changed (at most every 30 s)
@@ -7964,14 +7950,19 @@ std::string parseSmartUrl(const std::string& input) {
 // EVENT HANDLERS
 // ============================================================================
 
-// Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
-static void saveActiveTabState() {
-    // The page goes to the background: visibilitychange while it is still in
-    // front (never paused there: this is halfway through a tab switch)
+// The active tab's page goes to the background or is closed: it loses focus
+// and gets visibilitychange while it is still in front (never paused there:
+// the caller is halfway through leaving the tab)
+static void hideActivePage() {
     NoScriptPause noPause;
     blurPagesOfTab(g_activeTabId);
     if (g_scriptContext) g_scriptContext->setVisible(false);
     hideFramesOfTab(g_activeTabId);
+}
+
+// Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
+static void saveActiveTabState() {
+    hideActivePage();
     // Changes the page has not been laid out for since
     const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     for (Tab& t : g_tabs) {
@@ -8041,17 +8032,15 @@ static ZepraBrowser::SessionStore::ClosedTabs g_closedTabs;
 static void rememberClosedTab(const Tab& tab, size_t index) {
     const std::string& url = tab.pendingLoad && !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
     if (!ZepraBrowser::SessionStore::ClosedTabs::worthKeeping(url)) return;
-    // The active tab's scripts are held by the page globals
-    ScriptContext* scripts = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
-    Tab::Unloaded page = tab.unloaded ? *tab.unloaded : pageToReload(tab, scripts);
+    const Tab::Unloaded page = tab.unloaded ? *tab.unloaded : pageToReload(tab);
     ZepraBrowser::SessionStore::ClosedTab closed;
     closed.page = {url, tab.title, page.url == url ? page.scrollY : 0.0f};
     ZepraBrowser::PagesAround around = pagesAroundTab(tab);
     closed.back = std::move(around.back);
     closed.forward = std::move(around.forward);
     closed.index = index;
-    closed.storageOrigin = std::move(page.storageOrigin);
-    closed.sessionStorage = std::move(page.sessionStorage);
+    closed.storageKey = Broker::storageKeyForUrl(url);
+    closed.sessionStorage = storageBroker().saveSession(tab.id, closed.storageKey);
     g_closedTabs.push(std::move(closed));
 }
 
@@ -8073,6 +8062,8 @@ static Tab pendingTab(const ZepraBrowser::UserData::SessionPage& page) {
     return tab;
 }
 
+static void forgetClosedSessions(const std::string& storageKey) { g_closedTabs.forgetSessionStorage(storageKey); }
+
 static size_t closedTabCount() { return g_closedTabs.size(); }
 static const ZepraBrowser::UserData::SessionPage& closedTabPage(size_t at) { return g_closedTabs.recent(at).page; }
 
@@ -8085,9 +8076,8 @@ static void reopenClosedTabAt(size_t at) {
     Tab tab = pendingTab(closed->page);
     tab.backStack = std::move(closed->back);
     tab.forwardStack = std::move(closed->forward);
-    tab.unloaded->storageOrigin = std::move(closed->storageOrigin);
-    tab.unloaded->sessionStorage = std::move(closed->sessionStorage);
     const int id = tab.id;
+    storageBroker().restoreSession(id, closed->storageKey, closed->sessionStorage);
     g_tabs.insert(g_tabs.begin() + static_cast<std::ptrdiff_t>(std::min(closed->index, g_tabs.size())), std::move(tab));
     onSelectTab(id);
 }
@@ -8100,6 +8090,15 @@ void onCloseTab(int tabId) {
     // The page may ask the user to stay (beforeunload) (RELEASE-HOOK WP5)
     if (tabId == g_activeTabId && !confirmLeavingPage()) return;
     pageAskingTabChanged(tabId, true);
+    // Many pages save what they hold when they are hidden: as long as their
+    // documents may store something
+    if (tabId == g_activeTabId) {
+        LeavingPages leaving;
+        hideActivePage();
+    }
+    // What it still wanted to open or save then is dropped
+    pageAskingTabChanged(tabId, true);
+    std::erase_if(g_pendingNewTabs, [tabId](const PendingSubmission& s) { return s.tabId == tabId; });
     // The tab's layout boxes are destroyed below
     ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
     ZepraBrowser::g_lazyImageLoader.releaseTab(tabId);
@@ -8120,6 +8119,7 @@ void onCloseTab(int tabId) {
     g_pageLoads.erase(tabId);
     g_pageResources.erase(tabId);
     revokeDocuments(tabId);
+    storageBroker().dropTab(tabId);
     ZepraBrowser::HttpCache::setTabBypass(tabId, false);
     ZepraBrowser::Security::forgetTab(tabId);
     // The images only this tab showed are freed once no box shows them (released above)
@@ -10080,7 +10080,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Background results wake the main loop, which sleeps while nothing changes
     Zepra::WebCore::setMainThreadWaker(&wakeForResults);
     // navigator.clipboard writes and reads the system clipboard (text)
-    Zepra::WebCore::PlatformHub::instance().setClipboardAccess(
+    platformBroker().setClipboardAccess(
         {[](const std::string& text) { return ZepraBrowser::Clipboard::instance().copy(text); },
          [](std::string& text) { text = ZepraBrowser::Clipboard::instance().paste(); return true; },
          nullptr});
@@ -10121,16 +10121,13 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // another account's in its own folder
     // (in recovery mode: in the temporary profile)
     if (ZepraBrowser::Recovery::active()) {
-        Zepra::WebCore::setLocalStorageDirectory(
-            (std::filesystem::path(ZepraBrowser::UserData::profileDir()) / "localStorage").string());
-        Zepra::WebCore::setIndexedDbDirectory(
-            (std::filesystem::path(ZepraBrowser::UserData::profileDir()) / "IndexedDB").string());
+        const std::filesystem::path profile = ZepraBrowser::UserData::profileDir();
+        storageBroker().setDirectory((profile / "localStorage").string());
+        idbBroker().setDirectory((profile / "IndexedDB").string());
     } else if (std::string config = isMainAccount() ? Zepra::Platform::getUserConfigDirectory()
                                                  : ZepraBrowser::UserData::profileDir(); !config.empty()) {
-        Zepra::WebCore::setLocalStorageDirectory(
-            (std::filesystem::path(config) / "localStorage").string());
-        Zepra::WebCore::setIndexedDbDirectory(
-            (std::filesystem::path(config) / "IndexedDB").string());
+        storageBroker().setDirectory((std::filesystem::path(config) / "localStorage").string());
+        idbBroker().setDirectory((std::filesystem::path(config) / "IndexedDB").string());
     }
 
     // Tabs left open by a run that did not quit normally: offered on the
@@ -10231,8 +10228,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     }
     std::cout << "[Session] Saved (clean exit)" << std::endl;
     saveHistoryNow();
-    Zepra::WebCore::flushLocalStorage(true);
-    Zepra::WebCore::flushIndexedDb(true);
+    storageBroker().flush(true);
+    idbBroker().flush(true);
     saveNetworkState(true);
 
     // Cleanup: the pages go first, while everything they use still exists.

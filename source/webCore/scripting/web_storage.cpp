@@ -7,14 +7,17 @@
 
 #include "scripting/web_storage.hpp"
 
+#include "scripting/webcrypto_algorithms.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <sstream>
+#include <iterator>
 #include <system_error>
+#include <utility>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -41,17 +44,25 @@ std::string lower(std::string s) {
 // ----------------------------------------------------------------------------
 
 std::optional<std::string> StorageArea::getItem(const std::string& key) const {
-    auto it = values_.find(key);
-    if (it == values_.end()) return std::nullopt;
-    return it->second;
+    const std::string* value = find(key);
+    return value ? std::optional<std::string>(*value) : std::nullopt;
 }
 
-bool StorageArea::setItem(const std::string& key, const std::string& value) {
+const std::string* StorageArea::find(const std::string& key) const {
+    auto it = values_.find(key);
+    return it == values_.end() ? nullptr : &it->second;
+}
+
+bool StorageArea::setItem(const std::string& key, const std::string& value) { return put(key, value, kMaxItems); }
+
+bool StorageArea::put(const std::string& key, const std::string& value, size_t maxItems) {
     auto it = values_.find(key);
     size_t used = used_;
     if (it != values_.end()) {
         if (it->second == value) return true;
         used -= key.size() + it->second.size();
+    } else if (order_.size() >= maxItems) {
+        return false;
     }
     used += key.size() + value.size();
     if (used > quota_) return false;
@@ -120,7 +131,7 @@ std::optional<StorageArea> StorageArea::deserialize(const std::string& bytes, si
         std::string key, value;
         if (!field(key) || !field(value)) return std::nullopt;
         // A file over the quota (it was raised by hand, or shrank) keeps what fits
-        area.setItem(key, value);
+        area.put(key, value, bytes.size());
     }
     area.dirty = false;
     return area;
@@ -164,34 +175,34 @@ std::string storageOriginOf(const std::string& url) {
 }
 
 // ----------------------------------------------------------------------------
-// The process-wide localStorage areas
+// LocalStorageStore
 // ----------------------------------------------------------------------------
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-struct LocalArea {
-    StorageArea area;
-    Clock::time_point lastWrite{};
-};
+constexpr size_t kMaxFileName = 200;   // (255 bytes are allowed; ".localstorage.tmp" comes after it)
 
-struct LocalStorageState {
-    std::string directory;
-    std::unordered_map<std::string, std::unique_ptr<LocalArea>> areas;
+/// The file names of a storage key; the same twice for one that is not long
+struct FilesOf {
+    fs::path whole;   // as it was always written before names were shortened
+    fs::path shortened;
+    /// The one to read and write
+    const fs::path& inUse() const {
+        std::error_code ec;
+        return fs::exists(whole, ec) ? whole : shortened;
+    }
 };
-
-LocalStorageState& state() {
-    static LocalStorageState s;
-    return s;
-}
 
 /// "https://a.test:8080" -> "https%3A%2F%2Fa.test%3A8080.localstorage": a
-/// file name on every platform that no other origin maps to
-std::string fileNameFor(const std::string& origin) {
+/// file name on every platform that no other key maps to. A long one ends in
+/// '~', which nothing else has, and the key's SHA-256.
+FilesOf filesFor(const std::string& directory, const std::string& key) {
     static const char kHex[] = "0123456789ABCDEF";
+    static const char kEnding[] = ".localstorage";
     std::string name;
-    for (unsigned char c : origin) {
+    for (unsigned char c : key) {
         if (std::isalnum(c) || c == '.' || c == '-' || c == '_') {
             name += static_cast<char>(c);
         } else {
@@ -200,14 +211,60 @@ std::string fileNameFor(const std::string& origin) {
             name += kHex[c & 15];
         }
     }
-    return name + ".localstorage";
+    const fs::path whole = fs::path(directory) / (name + kEnding);
+    if (name.size() <= kMaxFileName) return {whole, whole};
+    const auto digest = WebCrypto::digest(WebCrypto::Hash::Sha256, {key.begin(), key.end()});
+    name.resize(kMaxFileName - 1 - 2 * digest.size());
+    name += '~';
+    for (const uint8_t byte : digest) {
+        name += kHex[byte >> 4];
+        name += kHex[byte & 15];
+    }
+    return {whole, fs::path(directory) / (name + kEnding)};
 }
 
-bool writeArea(const std::string& origin, LocalArea& entry) {
-    const std::string& dir = state().directory;
+/// Where a file that could not be read as an area is put aside
+fs::path asideOf(fs::path file) {
+    file += ".bad";
+    return file;
+}
+
+/// How long to wait after the last try to write an area
+Clock::duration pauseAfter(int failures) {
+    return std::chrono::seconds(failures > 5 ? 60 : 1 << failures);
+}
+
+}  // namespace
+
+void LocalStorageStore::load(const std::string& key, Entry& entry) const {
+    const fs::path path = filesFor(directory_, key).inUse();
     std::error_code ec;
-    if (fs::create_directories(dir, ec)) fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-    fs::path path = fs::path(dir) / fileNameFor(origin);
+    const fs::file_status status = fs::status(path, ec);
+    if (status.type() == fs::file_type::not_found) return;
+    std::string bytes;
+    std::ifstream in;
+    if (fs::is_regular_file(status)) in.open(path, std::ios::binary);
+    char part[16384];
+    while (in.is_open() && (in.read(part, sizeof(part)), in.gcount() > 0)) bytes.append(part, static_cast<size_t>(in.gcount()));
+    if (!in.is_open() || in.bad()) {
+        entry.keepsFile = true;
+        std::cerr << "[Storage] cannot read the localStorage of " << key << ": what it stores now is not kept" << std::endl;
+        return;
+    }
+    if (auto area = StorageArea::deserialize(bytes)) {
+        entry.area = std::move(*area);
+        return;
+    }
+    fs::rename(path, asideOf(path), ec);
+    entry.keepsFile = static_cast<bool>(ec);
+    std::cerr << "[Storage] damaged localStorage file for " << key << ", starting empty" << std::endl;
+}
+
+bool LocalStorageStore::write(const std::string& key, Entry& entry) const {
+    std::error_code ec;
+    if (fs::create_directories(directory_, ec))
+        fs::permissions(directory_, fs::perms::owner_all, fs::perm_options::replace, ec);
+    const fs::path path = filesFor(directory_, key).inUse();
     fs::path temp = path;
     temp += ".tmp";
     {
@@ -216,6 +273,7 @@ bool writeArea(const std::string& origin, LocalArea& entry) {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
         if (!out) return false;
 #else
         // Readable by the user only: other local accounts must not see site data
@@ -243,55 +301,46 @@ bool writeArea(const std::string& origin, LocalArea& entry) {
         if (ec) return false;
     }
     entry.area.dirty = false;
-    entry.lastWrite = Clock::now();
     return true;
 }
 
-}  // namespace
-
-void setLocalStorageDirectory(const std::string& directory) {
-    flushLocalStorage(true);
-    state().directory = directory;
-    state().areas.clear();
+void LocalStorageStore::setDirectory(const std::string& directory) {
+    flush(true, nullptr);
+    directory_ = directory;
+    areas_.clear();
 }
 
-StorageArea* localStorageFor(const std::string& origin) {
-    if (origin.empty()) return nullptr;
-    auto& areas = state().areas;
-    auto it = areas.find(origin);
-    if (it != areas.end()) return &it->second->area;
-    auto entry = std::make_unique<LocalArea>();
-    if (!state().directory.empty()) {
-        std::ifstream in(fs::path(state().directory) / fileNameFor(origin), std::ios::binary);
-        if (in) {
-            std::stringstream bytes;
-            bytes << in.rdbuf();
-            if (auto area = StorageArea::deserialize(bytes.str())) {
-                entry->area = std::move(*area);
-            } else {
-                std::cerr << "[Storage] unreadable localStorage file for " << origin << ", starting empty" << std::endl;
-            }
-        }
-    }
-    StorageArea* area = &entry->area;
-    areas.emplace(origin, std::move(entry));
-    return area;
+StorageArea& LocalStorageStore::areaOf(const std::string& key) {
+    const auto [it, made] = areas_.try_emplace(key);
+    if (made && !directory_.empty()) load(key, it->second);
+    return it->second.area;
 }
 
-void flushLocalStorage(bool force) {
-    if (state().directory.empty()) return;
+void LocalStorageStore::clear(const std::string& key) {
+    areaOf(key).clear();
+    Entry& entry = areas_.at(key);
+    if (std::exchange(entry.keepsFile, false)) entry.area.dirty = true;
+    if (directory_.empty()) return;
+    const FilesOf files = filesFor(directory_, key);
+    std::error_code ec;
+    fs::remove(asideOf(files.whole), ec);
+    fs::remove(asideOf(files.shortened), ec);
+}
+
+void LocalStorageStore::flush(bool force, const std::function<bool(const std::string& key)>& inUse) {
+    if (directory_.empty()) return;
     const auto now = Clock::now();
-    for (auto& [origin, entry] : state().areas) {
-        if (!entry->area.dirty) continue;
-        if (!force && now - entry->lastWrite < std::chrono::seconds(1)) continue;
-        if (!writeArea(origin, *entry)) {
-            std::cerr << "[Storage] could not write localStorage for " << origin << std::endl;
+    for (auto it = areas_.begin(); it != areas_.end();) {
+        auto& [key, entry] = *it;
+        if (entry.area.dirty && !entry.keepsFile &&
+            (force || entry.lastTry == Clock::time_point{} || now - entry.lastTry >= pauseAfter(entry.failures))) {
+            entry.lastTry = now;
+            entry.failures = write(key, entry) ? 0 : entry.failures + 1;
+            if (entry.failures) std::cerr << "[Storage] could not write localStorage for " << key << std::endl;
         }
+        const bool stays = entry.area.dirty || !inUse || inUse(key);
+        it = stays ? std::next(it) : areas_.erase(it);
     }
-}
-
-void resetLocalStorageForTesting() {
-    state().areas.clear();
 }
 
 } // namespace Zepra::WebCore

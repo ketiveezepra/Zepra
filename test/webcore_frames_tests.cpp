@@ -5,11 +5,13 @@
  * (scripting/frame_bindings.cpp), with a frame tree of the test's own:
  * windows of the same origin, WindowProxy and Location across origins
  * (HTML 7.2.1.3, 7.2.3), window.postMessage (HTML 9.3), MessagePorts between
- * frames, navigation of other frames, sandbox flags, the load events and
- * documents that are gone.
+ * frames, navigation of other frames, sandbox flags, storage, the load events
+ * and documents that are gone.
  */
 
 #include <gtest/gtest.h>
+
+#include "page_services_for_tests.hpp"
 
 #include "browser/dom.hpp"
 #include "bytecode/bytecode_generator.hpp"
@@ -37,6 +39,9 @@ int g_width = 1280;
 int g_height = 800;
 
 using namespace Zepra::WebCore;
+using ZepraBrowser::Broker::FrameRecord;
+using ZepraBrowser::Broker::FrameToken;
+using ZepraBrowser::Broker::TestBrowser;
 
 namespace {
 
@@ -52,6 +57,7 @@ public:
         InteractionState interaction;    // while another page is in place
         FrameSandbox sandbox;
         std::unique_ptr<DOMDocument> document;
+        FrameToken token;                // of that document
         std::unique_ptr<ScriptContext> script;
         std::vector<std::string> console;
         std::vector<std::string> dialogs;
@@ -128,6 +134,7 @@ public:
         } while (std::chrono::steady_clock::now() < end || (waiting && std::chrono::steady_clock::now() < latest));
     }
 
+    TestBrowser browser;
     std::vector<std::string> log;     // what scripts asked of the browser
     NavigationAnswer answer = NavigationAnswer::Started;
     bool foreignPagesAround = false;   // SameSite cookies are not the frames' own
@@ -241,6 +248,11 @@ private:
         f.script->setNavigationHandler([this, id = f.id](const NavigationRequest& request) {
             log.push_back("self " + std::to_string(id) + " " + request.url);
         });
+        // (an about: document is who made it)
+        const bool inherits = f.url.compare(0, 6, "about:") == 0 && f.origin != "null";
+        const std::string url = inherits ? f.origin + "/" : f.url;
+        f.token = browser.frames.commit(FrameRecord::forDocument(static_cast<int>(f.id), kTab, url, f.sandbox.opaqueOrigin, url));
+        f.script->setPageServices(browser.servicesOf(f.token));
         f.script->setFrame(this, f.id, f.sandbox);
         f.script->initialize(f.document.get());
         f.script->setPageUrl(f.url);
@@ -269,9 +281,12 @@ private:
     }
     void retire(Frame& f) {
         if (!f.script) return;
+        browser.frames.revoke(f.token);
         f.script->frameDiscarded();
         retired_.emplace_back(std::move(f.script), std::move(f.document));
     }
+
+    static constexpr int kTab = 1;
 
     std::map<FrameId, Frame> frames_;
     std::vector<std::pair<std::unique_ptr<ScriptContext>, std::unique_ptr<DOMDocument>>> retired_;
@@ -492,7 +507,32 @@ TEST_F(Frames, StorageIsTheOrigins) {
     EXPECT_EQ(eval("sessionStorage.setItem('k', 's'); localStorage.setItem('k', 'l');"
                    " kid.sessionStorage.getItem('k') + kid.localStorage.getItem('k')"), "sl");
     EXPECT_EQ(tree.eval(cross, "String(sessionStorage.getItem('k')) + localStorage.getItem('k')"), "nullnull");
-    eval("sessionStorage.clear(); localStorage.clear();");
+}
+
+TEST_F(Frames, AFrameHearsWhatThePageStores) {
+    const std::string listen = "var heard = []; addEventListener('storage', function (e) {"
+                               " heard.push([e.key, e.newValue, e.url, e.storageArea === sessionStorage].join()); });";
+    for (const FrameId id : {page, same, cross}) tree.eval(id, listen);
+    eval("sessionStorage.k = 1; localStorage.k = 2;");
+    tree.pump();
+    EXPECT_EQ(tree.eval(same, "heard.join(' ')"), "k,1,https://a.test/dir/page,true k,2,https://a.test/dir/page,false");
+    EXPECT_EQ(eval("heard.length"), "0");
+    EXPECT_EQ(tree.eval(cross, "heard.length"), "0");
+    // By the document that has the storage, whoever calls
+    eval("kid.localStorage.k = 3");
+    tree.pump();
+    EXPECT_EQ(eval("heard.join(' ')"), "k,3,https://a.test/inner/same,false");
+    EXPECT_EQ(tree.eval(same, "heard.length"), "2");
+}
+
+// What a script kept of a removed frame gives nothing any more, and stores nothing
+TEST_F(Frames, TheStorageOfARemovedFrameIsRefused) {
+    eval("localStorage.k = 1; var kept = [kid.localStorage, kid.sessionStorage];");
+    tree.remove(same);
+    EXPECT_EQ(thrown("kept[0].getItem('k')"), "SecurityError!");
+    EXPECT_EQ(thrown("kept[0].setItem('k', 2)"), "SecurityError!");
+    EXPECT_EQ(thrown("kept[1].length"), "SecurityError!");
+    EXPECT_EQ(eval("localStorage.k"), "1");
 }
 
 // A page may navigate a frame deeper in another origin's page to about:blank:
@@ -508,11 +548,9 @@ TEST(FrameOrigins, ABlankDocumentHasTheStorageOfThePageThatMadeIt) {
         const FrameId blank = tree.madeBy(top, victim, "c", told);
         EXPECT_EQ(tree.eval(top, "var b = frames[0].frames[0]; [b.document.cookie, b.localStorage.getItem('k'),"
                                  " b.sessionStorage.getItem('k'), b.origin].join()"), ",evil,evil,https://evil.test") << told;
-        EXPECT_EQ(tree.script(blank).storageOrigin(), "https://evil.test");
         EXPECT_EQ(tree.script(blank).initiatorUrl(), told ? "https://evil.test/dir/page" : "https://evil.test/");
         EXPECT_EQ(tree.script(blank).baseUrl(), tree.script(blank).initiatorUrl());
-        tree.eval(victim, "document.cookie = 'secret=; max-age=0'; localStorage.clear()");
-        tree.eval(top, "localStorage.clear()");
+        tree.eval(victim, "document.cookie = 'secret=; max-age=0'");
     }
 }
 

@@ -42,6 +42,7 @@ class MutationObservers;
 class CSSComputedStyle;
 class CSSAnimationController;
 struct ImagePixels;
+struct StorageChange;
 class NodeWrapper;
 class WrapperTable;
 class EventObject;
@@ -268,6 +269,12 @@ public:
     /// Fires the `message` event of window.postMessage at the window (HTML 9.3.3)
     void fireMessageEvent(const Zepra::Runtime::Value& data, const Zepra::Runtime::Value& origin,
                           const Zepra::Runtime::Value& source, const Zepra::Runtime::Value& ports);
+    /// What localStorage and sessionStorage are to the page's scripts, for storageArea
+    void setStorageObjects(Zepra::Runtime::Object* local, Zepra::Runtime::Object* session);
+    /// StorageEvent is defined now, and the page's scripts have not changed it yet
+    void rememberStorageEvent();
+    /// Fires `storage` at the window: another document changed an area (HTML 12.2.1)
+    void fireStorageEvent(const StorageChange& change);
     /// The browser makes this event, not the page: isTrusted is true. Nothing for another object
     static void markTrusted(Zepra::Runtime::Object* event);
     /// "Report an exception" (HTML 8.1.4.6): when the page listens for it,
@@ -499,6 +506,9 @@ private:
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
     Zepra::Runtime::Object* submitEventProto_ = nullptr;
     Zepra::Runtime::Object* messageEventProto_ = nullptr;
+    Zepra::Runtime::Object* storageEventProto_ = nullptr;
+    Zepra::Runtime::Object* localStorage_ = nullptr;
+    Zepra::Runtime::Object* sessionStorage_ = nullptr;
     Zepra::Runtime::Object* errorEventProto_ = nullptr;
     Zepra::Runtime::Object* promiseRejectionEventProto_ = nullptr;
     bool reportingError_ = false;   ///< an error or unhandledrejection event is being dispatched

@@ -181,6 +181,40 @@ static float drawPermissionRow(float x, float y, float w, const std::string& sit
     return 32;
 }
 
+/// What a storage key's localStorage and databases hold
+struct SiteStorage {
+    size_t items = 0, itemBytes = 0, databaseBytes = 0;
+    bool databases = false;   // (one may hold nothing yet)
+};
+static double g_siteStorageReadMs = -1e18;   // when siteStorage() asks the brokers again
+
+/// (Read again after a second, or later when it takes long: the panel is drawn
+/// every frame, and what no page uses comes from the disk)
+static const SiteStorage& siteStorage(const std::string& storageKey) {
+    static SiteStorage last;
+    static std::string lastKey;
+    if (storageKey == lastKey && steadyMs() < g_siteStorageReadMs) return last;
+    lastKey = storageKey;
+    last = {};
+    if (storageKey.empty()) return last;
+    const double start = steadyMs();
+    std::tie(last.items, last.itemBytes) = storageBroker().localUsage(storageKey);
+    last.databaseBytes = idbBroker().usage(storageKey);
+    last.databases = idbBroker().hasDatabases(storageKey);
+    g_siteStorageReadMs = steadyMs() + std::max(1000.0, 20 * (steadyMs() - start));
+    return last;
+}
+
+/// Empties a storage key's localStorage and databases, on disk too
+static void clearKeptStorage(const std::string& storageKey) {
+    if (storageKey.empty()) return;
+    storageBroker().clearLocal(storageKey);
+    storageBroker().flush(true);
+    idbBroker().clear(storageKey);
+    idbBroker().flush(true);
+    g_siteStorageReadMs = -1e18;
+}
+
 static float drawSiteInfoPanel(float x, float y, float w) {
     float y0 = y;
     std::string url = g_currentUrl;
@@ -332,23 +366,22 @@ static float drawSiteInfoPanel(float x, float y, float w) {
     text(fitText("Cookies last until Zepra closes.", w, 10.0f), x, y + 10, PanelColor::faint, 10.0f);
     y += 22;
 
-    // Site data (localStorage)
+    // Site data (localStorage and IndexedDB)
     y += 8;
     panelSectionLabel(x, y, "SITE DATA");
     y += 22;
-    std::string origin = Zepra::WebCore::storageOriginOf(url);
-    Zepra::WebCore::StorageArea* area = origin.empty() ? nullptr : Zepra::WebCore::localStorageFor(origin);
-    size_t items = area ? area->length() : 0;
-    text(items ? "Local storage: " + std::to_string(items) + " items, " + DL::formatBytes((int64_t)area->usedBytes())
-               : std::string("No local storage"),
-         x, y + 14, PanelColor::text, 12.0f);
-    if (items) {
-        panelTextButton(x + w - textWidth("Clear", 12.0f) - 20, y, "Clear", [origin]() {
-            if (auto* a = Zepra::WebCore::localStorageFor(origin)) {
-                a->clear();
-                Zepra::WebCore::flushLocalStorage(true);
-            }
-            showNotice("Local storage cleared");
+    const std::string storageKey = Broker::storageKeyForUrl(url);
+    const SiteStorage stored = siteStorage(storageKey);
+    const bool any = stored.items || stored.databases;
+    const float clearWidth = textWidth("Clear", 12.0f) + 20;
+    text(fitText(any ? "Local storage: " + std::to_string(stored.items) + " items, " + DL::formatBytes((int64_t)stored.itemBytes) +
+                           "; databases: " + DL::formatBytes((int64_t)stored.databaseBytes)
+                     : std::string("No local storage or databases"),
+                 any ? w - clearWidth - 8 : w, 12.0f), x, y + 14, PanelColor::text, 12.0f);
+    if (any) {
+        panelTextButton(x + w - clearWidth, y, "Clear", [storageKey]() {
+            clearKeptStorage(storageKey);
+            showNotice("Local storage and databases cleared");
         }, false, true);
     }
     y += 34;
@@ -376,15 +409,12 @@ static float drawSiteInfoPanel(float x, float y, float w) {
         y += 34;
     }
     y += 8;
-    panelTextButton(x, y, "Clear all data for this site", [site, origin]() {
+    panelTextButton(x, y, "Clear all data for this site", [site, storageKey]() {
         deleteCookiesOfSite(site);
-        if (auto* a = origin.empty() ? nullptr : Zepra::WebCore::localStorageFor(origin)) {
-            a->clear();
-            Zepra::WebCore::flushLocalStorage(true);
-        }
+        clearKeptStorage(storageKey);
         // The sessionStorage of its pages is the tabs', and outlives them
-        for (Tab& tab : g_tabs)
-            if (auto kept = tab.sessionAreas.find(origin); kept != tab.sessionAreas.end()) kept->second->clear();
+        storageBroker().clearSession(storageKey);
+        forgetClosedSessions(storageKey);
         showNotice("Cookies and storage cleared for " + site);
     }, false, true);
     y += 40;

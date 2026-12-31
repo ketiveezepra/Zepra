@@ -942,7 +942,12 @@ static FramePolicy::ContentPolicies nextDocumentPolicies() {
     const PageFrames& page = g_pageFrames[g_activeTabId];
     return g_frame ? page.policies : page.nextPolicies;
 }
-static bool frameHasOpaqueOrigin() { return g_frame && g_frame->sandbox.opaqueOrigin; }
+/// The document in place is a frame's whose origin is not that of its address
+/// (sandboxed, or made by a page that is). A file has none others could name anyway.
+static bool frameHasOpaqueOrigin() {
+    return g_frame && (g_frame->sandbox.opaqueOrigin || (ZepraBrowser::Security::isHttpScheme(g_currentUrl) &&
+                                                         g_frame->originKey.compare(0, 7, "opaque:") == 0));
+}
 /// A page the frame in place opens would have to keep its sandbox: a tab cannot
 /// have one, so it opens none
 static bool frameMayNotOpenTabs(const FramePage* frame) {
@@ -959,11 +964,7 @@ static FrameHost& frameHost();
 
 /// A duplicate of a tab, and one a page opens (HTML 7.3.1.7), starts with a copy of its sessionStorage
 static void copySessionStorage(int fromTab, int toTab) {
-    Tab* from = tabById(fromTab);
-    Tab* to = tabById(toTab);
-    if (!from || !to || from == to) return;
-    for (const auto& [origin, area] : from->sessionAreas)
-        if (area->length() > 0) to->sessionAreas[origin] = std::make_shared<Zepra::WebCore::StorageArea>(*area);
+    if (tabById(fromTab) && tabById(toTab)) storageBroker().copySession(fromTab, toTab);
 }
 
 static void connectFrameScripts() {
@@ -978,15 +979,6 @@ static void connectFrameScripts() {
         page.policies = std::move(policies);
         page.originKey = originKeyFor(g_currentUrl);
     }
-    g_scriptContext->setSessionStorageSource([tabId = tabOfPage(id)](const std::string& origin) {
-        std::shared_ptr<Zepra::WebCore::StorageArea> area;
-        if (Tab* tab = tabById(tabId)) {
-            auto& kept = tab->sessionAreas[origin];
-            if (!kept) kept = std::make_shared<Zepra::WebCore::StorageArea>();
-            area = kept;
-        }
-        return area;
-    });
     g_scriptContext->setFrame(&frameHost(), (FrameId)id, g_frame ? g_frame->sandbox : FrameSandbox{});
     g_scriptContext->setReferrer(referrer);
     g_scriptContext->setChildFramesLoading([id] { return childFramesLoading(id); });
@@ -1316,6 +1308,16 @@ static std::string historyOriginOf(const FrameDocument& document) {
     return document.sandbox.opaqueOrigin ? "sandboxed " + origin : origin;
 }
 
+/// A policy's `sandbox` holds for a document as its frame's attribute does
+/// (also for a document that has the policies of the page that made it)
+static void applyPolicySandbox(FrameDocument& document) {
+    for (const FramePolicy::ContentPolicy& policy : document.policies) {
+        if (!policy.sandbox) continue;
+        document.sandbox = Zepra::WebCore::parseFrameSandbox(*policy.sandbox, document.sandbox);
+        document.limits = FramePolicy::sandboxLimits(*policy.sandbox, document.limits);
+    }
+}
+
 /// Shows a document in the frame. Its old page is gone from here on.
 static void showDocument(FramePage& frame, FrameDocument shown) {
     PageScope page(frame.id);
@@ -1415,12 +1417,8 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     } else {
         shown.originKey = originKeyFor(url);
         shown.policies = std::move(answer.policies);
-        for (const FramePolicy::ContentPolicy& policy : shown.policies) {
-            if (!policy.sandbox) continue;
-            shown.sandbox = Zepra::WebCore::parseFrameSandbox(*policy.sandbox, shown.sandbox);
-            shown.limits = FramePolicy::sandboxLimits(*policy.sandbox, shown.limits);
-        }
     }
+    applyPolicySandbox(shown);
     using ZepraBrowser::SessionStore::htmlEscape;
     const std::string name = url.substr(url.find_last_of('/') + 1, 200);
     static const std::vector<std::string> textTypes{"text/plain", "text/css", "text/javascript", "application/javascript",
@@ -1561,6 +1559,7 @@ static void startFrameLoad(FramePage& frame) {
         shown.sandbox = sandboxFor(frame);
         shown.limits = limitsFor(frame);
         shown.policies = to.asking.policies;
+        applyPolicySandbox(shown);
         showDocument(frame, std::move(shown));
         return;
     }

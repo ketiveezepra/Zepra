@@ -15,6 +15,7 @@
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/custom_elements.hpp"
 #include "scripting/mutation_observer.hpp"
+#include "scripting/page_services.hpp"
 #include "scripting/page_url.hpp"
 #include "css/css_value_text.hpp"
 #include "css/computed_style_values.hpp"
@@ -1289,7 +1290,7 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
                                 pointerEventProto_, wheelEventProto_, touchEventProto_,
                                 styleDeclarationProto_, domRectProto_, matrixProto_, pointProto_, keyboardEventProto_, inputEventProto_,
                                 focusEventProto_, submitEventProto_, messageEventProto_, errorEventProto_,
-                                promiseRejectionEventProto_,
+                                promiseRejectionEventProto_, storageEventProto_, localStorage_, sessionStorage_,
                                 listItemFn_, listNamedItemFn_,
                                 attrNamedItemFn_, allCollection_, mediaQueryListEventProto_}) {
         tracer.cell(proto);
@@ -6624,11 +6625,11 @@ void DOMBindings::callHandler(Object* target, EventObject* e, bool) {
         if (isFunction(global)) handler = global;
     }
     if (handler.isUndefined()) {
-        // <body onload="..."> handles the window's load
+        // <body onload="..."> and <body onstorage="..."> are the window's handlers
         DOMElement* source = nullptr;
         NodeWrapper* w = dynamic_cast<NodeWrapper*>(target);
         if (w) source = asElement(w->node);
-        else if (target == global_ && e->type == "load" && document_) source = document_->body();
+        else if (target == global_ && (e->type == "load" || e->type == "storage") && document_) source = document_->body();
         if (source && source->hasAttribute(name) && compileFunction_) {
             NodeWrapper* holder = w ? w : wrapperOf(source);
             const std::string code = source->getAttribute(name);
@@ -6708,6 +6709,30 @@ void DOMBindings::fireMessageEvent(const Value& data, const Value& origin, const
     e->set("lastEventId", str(""));
     e->set("source", source);
     e->set("ports", ports);
+    dispatch(global_, e);
+}
+
+void DOMBindings::setStorageObjects(Object* local, Object* session) {
+    localStorage_ = keep(local);
+    sessionStorage_ = keep(session);
+}
+
+void DOMBindings::rememberStorageEvent() {
+    const Value constructor = vm_->getGlobal("StorageEvent");
+    const Value proto = constructor.isObject() ? constructor.asObject()->get("prototype") : Value::undefined();
+    if (proto.isObject()) storageEventProto_ = keep(proto.asObject());
+}
+
+void DOMBindings::fireStorageEvent(const StorageChange& change) {
+    const auto text = [](const std::shared_ptr<const std::string>& value) { return value ? str(*value) : Value::null(); };
+    Object* area = change.kind == StorageKind::Local ? localStorage_ : sessionStorage_;
+    EventObject* e = newEvent(storageEventProto_ ? storageEventProto_ : eventProto_, "storage", Value::undefined());
+    e->trusted = true;
+    e->set("key", change.cleared ? Value::null() : str(change.key));
+    e->set("oldValue", change.cleared ? Value::null() : text(change.oldValue));
+    e->set("newValue", change.cleared ? Value::null() : text(change.newValue));
+    e->set("url", str(change.url));
+    e->set("storageArea", area ? Value::object(area) : Value::null());
     dispatch(global_, e);
 }
 

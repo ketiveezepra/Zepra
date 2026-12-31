@@ -123,6 +123,7 @@ private:
     const NetBroker& net_;
     const StreamWiring wiring_;
     std::shared_ptr<State> state_;
+    uint64_t listener_ = 0;   // of frames_
 };
 
 } // namespace ZepraBrowser::Broker

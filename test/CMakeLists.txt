@@ -253,6 +253,26 @@ if(TARGET nxmedia)
     set_tests_properties(NxMediaTestsWithoutFfmpeg PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null;NXMEDIA_NO_AVCODEC=1")
 endif()
 
+# What pages keep and share, as the browser gives it (page_services_for_tests.hpp)
+if(TARGET webcore)
+    add_library(page_services_for_tests STATIC
+                ${PROJECT_SOURCE_DIR}/source/integration/broker/frame_registry.cpp
+                ${PROJECT_SOURCE_DIR}/source/integration/broker/storage_key.cpp
+                ${PROJECT_SOURCE_DIR}/source/integration/broker/storage_broker.cpp
+                ${PROJECT_SOURCE_DIR}/source/integration/broker/idb_broker.cpp
+                ${PROJECT_SOURCE_DIR}/source/integration/broker/platform_broker.cpp
+                ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+    target_include_directories(page_services_for_tests PUBLIC ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(page_services_for_tests PUBLIC webcore networking)
+
+    add_executable(storage_broker_tests storage_broker_tests.cpp idb_broker_tests.cpp platform_broker_tests.cpp)
+    target_link_libraries(storage_broker_tests page_services_for_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(storage_broker_tests pthread)
+    endif()
+    add_test(NAME StorageBrokerTests COMMAND storage_broker_tests)
+endif()
+
 # =============================================================================
 # WebCore layout tests (default styles, presentational hints, tables)
 # =============================================================================
@@ -285,7 +305,7 @@ if(TARGET webcore)
 
     # Page scripts and the DOM: live wrappers, mutations, events
     add_executable(webcore_dom_bindings_tests webcore_dom_bindings_tests.cpp)
-    target_link_libraries(webcore_dom_bindings_tests webcore GTest::gtest GTest::gtest_main)
+    target_link_libraries(webcore_dom_bindings_tests page_services_for_tests webcore GTest::gtest GTest::gtest_main)
     if(NOT WIN32)
         target_link_libraries(webcore_dom_bindings_tests pthread)
     endif()
@@ -303,7 +323,7 @@ if(TARGET webcore)
 
     # Dedicated workers: messages, structured clone, errors, terminate, importScripts
     add_executable(webcore_worker_tests webcore_worker_tests.cpp)
-    target_link_libraries(webcore_worker_tests webcore GTest::gtest GTest::gtest_main)
+    target_link_libraries(webcore_worker_tests page_services_for_tests webcore GTest::gtest GTest::gtest_main)
     if(NOT WIN32)
         target_link_libraries(webcore_worker_tests pthread)
     endif()
@@ -317,7 +337,7 @@ if(TARGET webcore)
 
     # The frames of a page: window relations, WindowProxy across origins, postMessage, sandbox
     add_executable(webcore_frames_tests webcore_frames_tests.cpp)
-    target_link_libraries(webcore_frames_tests webcore GTest::gtest GTest::gtest_main)
+    target_link_libraries(webcore_frames_tests page_services_for_tests webcore GTest::gtest GTest::gtest_main)
     if(NOT WIN32)
         target_link_libraries(webcore_frames_tests pthread)
     endif()
@@ -333,7 +353,7 @@ if(TARGET webcore)
     # BroadcastChannel, Web Locks, CompressionStream, navigator.clipboard/storage/permissions/onLine,
     # structuredClone({ transfer }): the hub, the codec, and pages and workers from script
     add_executable(webcore_platform_apis_tests webcore_platform_apis_tests.cpp)
-    target_link_libraries(webcore_platform_apis_tests webcore GTest::gtest GTest::gtest_main)
+    target_link_libraries(webcore_platform_apis_tests page_services_for_tests webcore GTest::gtest GTest::gtest_main)
     if(NOT WIN32)
         target_link_libraries(webcore_platform_apis_tests pthread)
     endif()
@@ -401,7 +421,7 @@ if(TARGET webcore)
 
     # indexedDB: the store, and from script keys, key paths, transactions, cursors, indexes, versions, two pages, the disk
     add_executable(webcore_indexeddb_tests webcore_indexeddb_tests.cpp)
-    target_link_libraries(webcore_indexeddb_tests webcore GTest::gtest GTest::gtest_main)
+    target_link_libraries(webcore_indexeddb_tests page_services_for_tests webcore GTest::gtest GTest::gtest_main)
     if(NOT WIN32)
         target_link_libraries(webcore_indexeddb_tests pthread)
     endif()
@@ -856,7 +876,7 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endforeach()
     # Web security rules in the real browser against local servers (also needs python3)
-    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents)
+    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents storage)
         add_test(NAME BrowserSecurity.${rule}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)

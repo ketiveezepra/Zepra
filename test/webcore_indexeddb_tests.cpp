@@ -13,6 +13,8 @@
 
 #include <gtest/gtest.h>
 
+#include "page_services_for_tests.hpp"
+
 #include "browser/dom.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/indexeddb_store.hpp"
@@ -337,10 +339,19 @@ TEST(IdbStore, OpenQueueConnectionsAndNotices) {
     const std::vector<IdbNotice> notices = o.takeNotices(c2);
     ASSERT_EQ(notices.size(), 1u);
     EXPECT_EQ(notices[0].connection, conn2);
+    EXPECT_FALSE(notices[0].closed);
     EXPECT_EQ(notices[0].oldVersion, 1);
     EXPECT_EQ(notices[0].newVersion, 2);
+    // Taken once, and pending until its event has run
+    EXPECT_TRUE(o.takeNotices(c2).empty());
+    o.noticesDone(c1);  // not c1's
+    EXPECT_EQ(o.pendingNotices("db"), 1u);
+    EXPECT_EQ(woken1, 0);
+    o.noticesDone(c2);
     EXPECT_EQ(o.pendingNotices("db"), 0u);
     // Whoever asked hears that the events were delivered
+    EXPECT_EQ(woken1, 1);
+    o.noticesDone(c2);
     EXPECT_EQ(woken1, 1);
 
     EXPECT_FALSE(o.deleteDatabase(c1, "db"));
@@ -479,10 +490,20 @@ function all(requests, then) {
 }
 )JS";
 
+// The browser of the test that runs (IndexedDb::SetUp)
+std::unique_ptr<ZepraBrowser::Broker::TestBrowser> g_browser;
+
+/// The browser is closed without a last save and started again (no page may be open)
+void restartBrowser(const std::string& directory = "") {
+    g_browser = std::make_unique<ZepraBrowser::Broker::TestBrowser>();
+    g_browser->indexedDb.setDirectory(directory);
+}
+
 struct Page {
     std::unique_ptr<DOMDocument> doc;
     std::unique_ptr<ScriptContext> script;
     std::vector<std::string> console;
+    ZepraBrowser::Broker::FrameToken token;
 
     explicit Page(const std::string& url = "https://example.test/app/index.html") {
         HTMLParser parser;
@@ -491,6 +512,7 @@ struct Page {
         script->setConsoleHandler([this](const std::string& level, const std::string& message) {
             console.push_back(level + ": " + message);
         });
+        token = g_browser->commit(*script, url);
         script->initialize(doc.get());
         script->setPageUrl(url);
         eval(kPrelude);
@@ -545,14 +567,8 @@ std::string run(Page& page, const char* code) {
 
 class IndexedDb : public ::testing::Test {
 protected:
-    void SetUp() override {
-        setIndexedDbDirectory("");
-        resetIndexedDbForTesting();
-    }
-    void TearDown() override {
-        setIndexedDbDirectory("");
-        resetIndexedDbForTesting();
-    }
+    void SetUp() override { restartBrowser(); }
+    void TearDown() override { g_browser.reset(); }
 };
 
 TEST_F(IndexedDb, InterfacesAreDefined) {
@@ -1356,15 +1372,15 @@ struct TempDir {
 
 TEST_F(IndexedDb, DatabasesAreKeptOnDiskPerOrigin) {
     TempDir dir;
-    setIndexedDbDirectory(dir.path.string());
+    restartBrowser(dir.path.string());
     {
         Page first;
         EXPECT_EQ(run(first, kPersistWrite), "saved");
     }
     // The page is gone; what it committed is written and leaves memory
-    flushIndexedDb(true);
+    g_browser->indexedDb.flush(true);
     EXPECT_EQ(dir.files(), 1u);
-    resetIndexedDbForTesting();
+    restartBrowser(dir.path.string());
     {
         Page second("https://example.test/another/page.html");
         EXPECT_EQ(run(second, kPersistRead),
@@ -1378,20 +1394,19 @@ TEST_F(IndexedDb, DatabasesAreKeptOnDiskPerOrigin) {
         Page same("https://EXAMPLE.test:443/x");
         EXPECT_EQ(run(same, kCountDatabases), "databases 1");
     }
-    flushIndexedDb(true);
+    g_browser->indexedDb.flush(true);
     EXPECT_EQ(dir.files(), 1u);
-    setIndexedDbDirectory("");
 }
 
 TEST_F(IndexedDb, AnUnreadableFileStartsEmpty) {
     TempDir dir;
-    setIndexedDbDirectory(dir.path.string());
+    restartBrowser(dir.path.string());
     {
         Page first;
         EXPECT_EQ(run(first, kPersistWrite), "saved");
     }
-    flushIndexedDb(true);
-    resetIndexedDbForTesting();
+    g_browser->indexedDb.flush(true);
+    restartBrowser(dir.path.string());
     ASSERT_EQ(dir.files(), 1u);
     for (const auto& entry : fs::directory_iterator(dir.path)) {
         std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
@@ -1401,12 +1416,11 @@ TEST_F(IndexedDb, AnUnreadableFileStartsEmpty) {
         Page second;
         EXPECT_EQ(run(second, kCountDatabases), "databases 0");
     }
-    setIndexedDbDirectory("");
 }
 
 TEST_F(IndexedDb, APageWithoutAnOriginKeepsItsDatabasesToItself) {
     TempDir dir;
-    setIndexedDbDirectory(dir.path.string());
+    restartBrowser(dir.path.string());
     {
         Page blank("about:blank");
         EXPECT_EQ(run(blank, kOpaque), "opaque v");
@@ -1416,14 +1430,13 @@ TEST_F(IndexedDb, APageWithoutAnOriginKeepsItsDatabasesToItself) {
         EXPECT_EQ(run(other, kCountDatabases), "databases 0");
     }
     // Nothing of it reaches the disk
-    flushIndexedDb(true);
+    g_browser->indexedDb.flush(true);
     EXPECT_EQ(dir.files(), 0u);
-    setIndexedDbDirectory("");
 }
 
 TEST_F(IndexedDb, AnUnfinishedTransactionIsNotWritten) {
     TempDir dir;
-    setIndexedDbDirectory(dir.path.string());
+    restartBrowser(dir.path.string());
     {
         Page a;
         a.eval(kIsolationA);
@@ -1433,12 +1446,12 @@ TEST_F(IndexedDb, AnUnfinishedTransactionIsNotWritten) {
         a.eval("holdOpen()");
         ASSERT_TRUE(pumpUntil({&a}, a, "done === true")) << a.log();
         // While it runs nothing is written; at exit it is undone and the file holds what was committed
-        flushIndexedDb(false);
+        g_browser->indexedDb.flush(false);
         EXPECT_EQ(dir.files(), 0u);
-        flushIndexedDb(true);
+        g_browser->indexedDb.flush(true);
         EXPECT_EQ(dir.files(), 1u);
     }
-    resetIndexedDbForTesting();
+    restartBrowser(dir.path.string());
     Page b;
     b.eval(kIsolationB);
     b.eval("setup()");
@@ -1446,7 +1459,219 @@ TEST_F(IndexedDb, AnUnfinishedTransactionIsNotWritten) {
     b.eval("readB()");
     ASSERT_TRUE(pumpUntil({&b}, b, "done === true")) << b.log();
     EXPECT_EQ(b.log(), "b sees 1");
-    setIndexedDbDirectory("");
+}
+
+TEST_F(IndexedDb, AClosedDocumentIsRefused) {
+    Page page;
+    page.eval(kIsolationA);
+    page.eval("setup()");
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    g_browser->frames.revoke(page.token);
+    EXPECT_EQ(page.eval("[errorName(function () { indexedDB.open('x'); }), errorName(function () { db.transaction('s'); }),"
+                        " errorName(function () { indexedDB.databases(); }), errorName(function () { db.close(); })].join()"),
+              "SecurityError,InvalidStateError,SecurityError,no error");
+    // Keys need no databases
+    EXPECT_EQ(page.eval("indexedDB.cmp(1, 2) + IDBKeyRange.only(5).lower"), "4");
+    pumpFor({&page}, 10);
+    EXPECT_EQ(page.consoleText(), "");
+}
+
+TEST_F(IndexedDb, AClosedDocumentWaitsForNothing) {
+    Page a, b;
+    a.eval(kSharedA);
+    a.eval("openTwo()");
+    ASSERT_TRUE(pumpUntil({&a, &b}, a, "done === true")) << a.log();
+    b.eval("indexedDB.open('shared', 3).onblocked = function () { log.push('blocked'); };");
+    ASSERT_TRUE(pumpUntil({&a, &b}, b, "log.join() === 'blocked'")) << b.log();
+    // It is told that it may go on, and is gone before it does
+    a.eval("db.close()");
+    g_browser->frames.revoke(b.token);
+    pumpFor({&a, &b}, 20);
+    EXPECT_EQ(b.log(), "blocked");
+    EXPECT_EQ(b.consoleText(), "");
+}
+
+TEST_F(IndexedDb, APageWithoutAHostKeepsItsDatabasesToItself) {
+    TempDir dir;
+    restartBrowser(dir.path.string());
+    Page page, other;
+    for (Page* p : {&page, &other}) p->script->setPageServices({});
+    EXPECT_EQ(run(page, kOpaque), "opaque v");
+    EXPECT_EQ(run(other, kCountDatabases), "databases 0");
+    g_browser->indexedDb.flush(true);
+    EXPECT_EQ(dir.files(), 0u);
+}
+
+TEST_F(IndexedDb, OtherServicesAreUsedFromTheNextUseOn) {
+    Page page;
+    EXPECT_EQ(run(page, kOpaque), "opaque v");
+    // As a document of another site: its connections to the first one's databases close
+    g_browser->commit(*page.script, "https://other.test/");
+    page.eval("done = false; log = [];");
+    EXPECT_EQ(run(page, kCountDatabases), "databases 0");
+    Page same;
+    EXPECT_EQ(run(same, R"JS(
+var req = indexedDB.deleteDatabase('private');
+req.onblocked = failed('delete');
+req.onsuccess = function () { log.push('deleted'); done = true; };
+)JS"), "deleted");
+}
+
+// The user clears the site's data while a page writes
+const char* const kCleared = R"JS(
+var db = null;
+function setup() {
+  openDb('mine', 1, function (d) { d.createObjectStore('s'); }, function (d) { db = d; done = true; });
+}
+function write() {
+  db.onclose = function (e) { log.push('close ' + (e.target === db)); done = true; };
+  var tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s');
+  tx.oncomplete = function () { log.push('complete'); };
+  tx.onabort = function () { log.push('abort ' + tx.error.name); };
+  s.put('v', 'k').onsuccess = function () {
+    log.push('wrote');
+    (function again() { s.get('k').onsuccess = again; })();
+  };
+}
+)JS";
+
+TEST_F(IndexedDb, ClearingTheSitesDataEndsWhatIsOpen) {
+    TempDir dir;
+    restartBrowser(dir.path.string());
+    Page page, other("https://other.test/");
+    page.eval(kCleared);
+    page.eval("setup()");
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    EXPECT_EQ(run(other, kOpaque), "opaque v");
+    g_browser->indexedDb.flush(true);
+    EXPECT_EQ(dir.files(), 2u);
+    page.eval("done = false; write();");
+    ASSERT_TRUE(pumpUntil({&page}, page, "log.join() === 'wrote'")) << page.log();
+
+    g_browser->indexedDb.clear("https://example.test");
+    EXPECT_EQ(dir.files(), 1u);
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    pumpFor({&page}, 20);
+    // Never complete: nothing was kept
+    EXPECT_EQ(page.log(), "wrote|close true|abort AbortError");
+    EXPECT_EQ(page.eval("errorName(function () { db.transaction('s'); })"), "InvalidStateError");
+    page.eval("done = false; log = [];");
+    EXPECT_EQ(run(page, kCountDatabases), "databases 0");
+    // And it can begin again
+    page.eval("done = false; log = []; setup();");
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    EXPECT_EQ(page.eval("db.objectStoreNames.join() + log.join()"), "s");
+}
+
+// Cleared between a transaction's last request and its commit
+TEST_F(IndexedDb, ATransactionThatWasNotKeptNeverCompletes) {
+    Page page;
+    page.eval(kCleared);
+    page.eval("setup()");
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    page.script->setConsoleHandler([](const std::string&, const std::string& message) {
+        if (message == "now") g_browser->indexedDb.clear("https://example.test");
+    });
+    page.eval(R"JS(
+done = false;
+var tx = db.transaction('s', 'readwrite');
+tx.oncomplete = function () { log.push('complete'); done = true; };
+tx.onabort = function () { log.push('abort ' + tx.error.name); done = true; };
+tx.objectStore('s').put('v', 'k').onsuccess = function () { console.log('now'); tx.commit(); };
+)JS");
+    ASSERT_TRUE(pumpUntil({&page}, page, "done === true")) << page.log();
+    EXPECT_EQ(page.log(), "abort AbortError");
+}
+
+// A request that waits for another page's connection has one of its own
+TEST_F(IndexedDb, ClearingTheSitesDataEndsAnOpenRequest) {
+    Page a, b;
+    a.eval(kSharedA);
+    b.eval(kSharedB);
+    a.eval("openTwo()");
+    ASSERT_TRUE(pumpUntil({&a, &b}, a, "done === true")) << a.log();
+    b.eval(R"JS(
+var req = indexedDB.open('shared', 3);
+req.onblocked = function () { log.push('blocked'); };
+req.onsuccess = failed('open');
+req.onerror = function (e) { e.preventDefault(); log.push(req.error.name); done = true; };
+)JS");
+    ASSERT_TRUE(pumpUntil({&a, &b}, b, "log.join() === 'blocked'")) << b.log();
+    g_browser->indexedDb.clear("https://example.test");
+    ASSERT_TRUE(pumpUntil({&a, &b}, b, "done === true")) << b.log();
+    EXPECT_EQ(b.log(), "blocked|AbortError");
+    b.eval("done = false; log = [];");
+    EXPECT_EQ(run(b, kCountDatabases), "databases 0");
+}
+
+// A page that closes in its versionchange handler never blocks anybody, and a
+// request behind a deletion finds the database gone
+TEST_F(IndexedDb, TheNextRequestSeesTheDeletion) {
+    Page a, b;
+    a.eval(kSharedA);
+    a.eval("openTwo()");
+    ASSERT_TRUE(pumpUntil({&a, &b}, a, "done === true")) << a.log();
+    a.eval("db.onversionchange = function () { db.close(); };");
+    b.eval(R"JS(
+var del = indexedDB.deleteDatabase('shared');
+del.onblocked = failed('delete');
+del.onsuccess = function (e) { log.push('deleted ' + e.oldVersion); };
+)JS");
+    a.eval("done = false; log = []; openDb('shared', undefined, function (d, tx, e) { log.push('new ' + e.oldVersion); },"
+           " function (d) { log.push('open ' + d.version); done = true; });");
+    ASSERT_TRUE(pumpUntil({&a, &b}, a, "done === true")) << a.log() << "\n" << b.log();
+    EXPECT_EQ(b.log(), "deleted 2");
+    EXPECT_EQ(a.log(), "new 0|open 1");
+}
+
+TEST_F(IndexedDb, OverALimitIsAQuotaExceededError) {
+    Page page;
+    EXPECT_EQ(run(page, R"JS(
+var longName = 'n'.repeat(4097);
+openDb('limits', 1, function (db, tx) {
+  db.createObjectStore(longName.substring(1));
+  var s = db.createObjectStore('s');
+  log.push(errorName(function () { db.createObjectStore(longName); }), errorName(function () { s.createIndex(longName, 'x'); }),
+           errorName(function () { s.name = longName; }), s.name, errorName(function () { s.createIndex('i', longName + longName + longName + longName); }),
+           s.indexNames.length);
+}, function (db) {
+  var req = indexedDB.open(longName);
+  req.onsuccess = failed('open');
+  req.onerror = function (e) { e.preventDefault(); log.push(req.error.name); done = true; };
+});
+)JS"), "QuotaExceededError|QuotaExceededError|QuotaExceededError|s|QuotaExceededError|0|QuotaExceededError");
+}
+
+TEST_F(IndexedDb, SoIsAKeyThatIsTooLong) {
+#ifdef __SANITIZE_ADDRESS__
+    GTEST_SKIP() << "the page takes longer to write such a key than a script may run";
+#endif
+    Page page;
+    EXPECT_EQ(run(page, R"JS(
+openDb('limits', 1, function (db) { db.createObjectStore('s'); }, function (db) {
+  db.transaction('s', 'readwrite').objectStore('s').put(1, 'k'.repeat(299999)).onerror = function (e) {
+    e.preventDefault();
+    log.push(e.target.error.name);
+    done = true;
+  };
+});
+)JS"), "QuotaExceededError");
+}
+
+// More than one answer may hold (IdbCallLimits::answer)
+TEST_F(IndexedDb, GetAllOfManyBytes) {
+    Page page;
+    EXPECT_EQ(run(page, R"JS(
+openDb('big', 1, function (db) { db.createObjectStore('s').createIndex('i', 'i'); }, function (db) {
+  var tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s'), text = 'x'.repeat(9 * 1024 * 1024 - 1);
+  for (var i = 0; i < 5; i++) s.put({ i: i % 2, n: i, text: text }, i);
+  var ns = function (list) { return list.map(function (r) { return r.n + (r.text.length === text.length ? '' : '!'); }).join(''); };
+  all([s.getAll(), s.getAll(undefined, 4), s.index('i').getAll()], function (got) {
+    log.push(got.map(ns).join());
+    done = true;
+  });
+});
+)JS"), "01234,0123,02413");
 }
 
 }  // namespace

@@ -77,7 +77,7 @@ const char* platformApisScript() {
   };
 
   // ---- BroadcastChannel ----
-  var channels = {};                 // the open channels of this realm, by id
+  var channels = {};                 // the open channels of this realm that can get messages, by id
   var channelState = new WeakMap();  // channel -> { id, name, closed }
   var BroadcastChannel = function BroadcastChannel(name) {
     if (!(this instanceof BroadcastChannel)) throw needsNew('BroadcastChannel');
@@ -86,7 +86,7 @@ const char* platformApisScript() {
     var s = { id: 0, name: String(name), closed: false };
     s.id = P.channelOpen(s.name);
     channelState.set(channel, s);
-    channels[s.id] = channel;
+    if (s.id) channels[s.id] = channel;
     channel.onmessage = null;
     channel.onmessageerror = null;
     return channel;

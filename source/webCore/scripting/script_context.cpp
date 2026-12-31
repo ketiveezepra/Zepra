@@ -20,6 +20,7 @@
 #include "scripting/dom_bindings.hpp"
 #include "scripting/frame_bindings.hpp"
 #include "scripting/geometry_interfaces.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/window_interfaces_script.hpp"
@@ -257,9 +258,9 @@ const char* const kStorageScript = R"JS(
 )JS";
 
 // A Storage object (localStorage / sessionStorage): getItem, setItem,
-// removeItem, clear, key(n) and length over the area `area()` returns (looked
-// up on each call: the page's origin can change before its scripts run)
-Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<StorageArea*()> area) {
+// removeItem, clear, key(n) and length over what `host()` has of `kind` (asked
+// on each call: it throws once the page's document is gone)
+Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, StorageKind kind, std::function<WebStorageHost&()> host) {
     using namespace Zepra::Runtime;
     auto* storage = new Object();
 
@@ -280,45 +281,65 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
         }
     };
 
-    method("getItem", 1, [area, text, needs](Context*, const std::vector<Value>& args) -> Value {
+    method("getItem", 1, [host, kind, text, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 1, "getItem");
-        auto value = area()->getItem(text(args, 0));
+        const std::string key = text(args, 0);
+        auto value = host().get(kind, key);
         return value ? Value::string(Zepra::Runtime::collectable(new String(*value))) : Value::null();
     });
-    method("setItem", 2, [vm, area, text, needs](Context*, const std::vector<Value>& args) -> Value {
+    method("setItem", 2, [vm, host, kind, text, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 2, "setItem");
-        const std::string key = text(args, 0);
-        if (!area()->setItem(key, text(args, 1))) {
+        const std::string key = text(args, 0), value = text(args, 1);
+        if (!host().set(kind, key, value)) {
             throw ThrownException(vm->newDomException("QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value of '" +
                                                                                 key + "' exceeded the quota."));
         }
         return Value::undefined();
     });
-    method("removeItem", 1, [area, text, needs](Context*, const std::vector<Value>& args) -> Value {
+    method("removeItem", 1, [host, kind, text, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 1, "removeItem");
-        area()->removeItem(text(args, 0));
+        const std::string key = text(args, 0);
+        host().remove(kind, key);
         return Value::undefined();
     });
-    method("clear", 0, [area](Context*, const std::vector<Value>&) -> Value {
-        area()->clear();
+    method("clear", 0, [host, kind](Context*, const std::vector<Value>&) -> Value {
+        host().clear(kind);
         return Value::undefined();
     });
-    method("key", 1, [area, needs](Context*, const std::vector<Value>& args) -> Value {
+    method("key", 1, [host, kind, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 1, "key");
         const double index = args[0].toNumber();
         if (!(index >= 0) || index >= 4294967296.0) return Value::null();
-        auto key = area()->key(static_cast<size_t>(index));
+        auto key = host().key(kind, static_cast<size_t>(index));
         return key ? Value::string(Zepra::Runtime::collectable(new String(*key))) : Value::null();
     });
 
     PropertyDescriptor length;
-    length.getter = Value::object(createNativeFunction("length", [area](Context*, const std::vector<Value>&) -> Value {
-        return Value::number(static_cast<double>(area()->length()));
+    length.getter = Value::object(createNativeFunction("length", [host, kind](Context*, const std::vector<Value>&) -> Value {
+        return Value::number(static_cast<double>(host().length(kind)));
     }, 0));
     length.attributes = PropertyAttribute::Configurable;
     storage->defineProperty("length", length);
     return storage;
 }
+
+/// The storage of a page that shares it with no other: it goes with the page
+class OwnStorage final : public WebStorageHost {
+public:
+    StorageUse use() const override { return StorageUse::Private; }
+    std::optional<std::string> get(StorageKind kind, const std::string& key) override { return of(kind).getItem(key); }
+    bool set(StorageKind kind, const std::string& key, const std::string& value) override { return of(kind).setItem(key, value); }
+    void remove(StorageKind kind, const std::string& key) override { of(kind).removeItem(key); }
+    void clear(StorageKind kind) override { of(kind).clear(); }
+    std::optional<std::string> key(StorageKind kind, size_t index) override { return of(kind).key(index); }
+    size_t length(StorageKind kind) override { return of(kind).length(); }
+    std::vector<StorageChange> takeChanges() override { return {}; }
+    void setNews(std::function<void()>) override {}
+
+private:
+    StorageArea& of(StorageKind kind) { return kind == StorageKind::Local ? local_ : session_; }
+    StorageArea local_, session_;
+};
 } // namespace
 
 static double steadyNowMs() {
@@ -926,12 +947,15 @@ void ScriptContext::runTasks(bool timers, TaskDeadline deadline) {
 bool ScriptContext::runTaskSource(int source, TaskTurn& turn) {
     switch (source) {
         case NetworkTasks: return processNetworkResponses(turn);
-        case StreamTasks:
+        case StreamTasks: {
+            // (first: who gets a lock or a message may look at what was stored before it)
+            const bool all = fireStorageEvents(turn);
             pumpEventSources(eventSourceHost_.get());
             pumpWebSockets(webSocketRealm_.get());
             pumpPlatformApis(platformRealm_.get());
             pumpIndexedDb(indexedDbHost_.get());
-            return true;
+            return all;
+        }
         case ImportTasks: return settleDynamicImports(turn);
         case ScriptTasks: return runReadyScripts(turn);
         case TimerTasks: return runDueTimers(turn);
@@ -1096,9 +1120,40 @@ void ScriptContext::removeStoredCallback(const std::string& key) {
     if (callbackStore_) callbackStore_->deleteProperty(key);
 }
 
-StorageArea* ScriptContext::localStorageArea() {
-    StorageArea* area = localStorageFor(storageOrigin_);
-    return area ? area : opaqueStorage_.get();
+void ScriptContext::setPageServices(PageServices services) {
+    if (services_.storage) services_.storage->setNews(nullptr);
+    storageChanges_.clear();
+    services_ = std::move(services);
+    if (services_.storage) services_.storage->setNews(&wakeMainThread);
+    platformServicesChanged(platformRealm_.get());
+}
+
+WebStorageHost& ScriptContext::webStorage() {
+    WebStorageHost* host = services_.storage.get();
+    switch (host ? host->use() : StorageUse::Private) {
+        case StorageUse::Kept: return *host;
+        case StorageUse::Private: break;
+        case StorageUse::Denied:
+            domBindings_->raise("SecurityError", "Access to the storage of a document that is gone is denied.");
+    }
+    if (!ownStorage_) ownStorage_ = std::make_unique<OwnStorage>();
+    return *ownStorage_;
+}
+
+bool ScriptContext::fireStorageEvents(TaskTurn& turn) {
+    if (!domBindings_) return true;
+    // (once a turn: listeners in two frames may answer each other for ever)
+    if (storageChanges_.empty() && services_.storage) {
+        for (StorageChange& change : services_.storage->takeChanges()) storageChanges_.push_back(std::move(change));
+    }
+    while (!storageChanges_.empty() && !scriptsHeld()) {
+        if (turn.over()) return false;
+        const StorageChange change = std::move(storageChanges_.front());
+        storageChanges_.pop_front();
+        turn.ran = true;
+        runTask([&] { domBindings_->fireStorageEvent(change); }, "storage listener");
+    }
+    return true;
 }
 
 void ScriptContext::setPageUrl(const std::string& url) {
@@ -1314,6 +1369,7 @@ void ScriptContext::setupGlobals() {
             std::cerr << "[ScriptContext] " << name << " failed to install: " << interfaces.error << std::endl;
         }
     }
+    domBindings_->rememberStorageEvent();
     // BroadcastChannel, navigator.locks, CompressionStream, navigator.clipboard,
     // navigator.storage and navigator.permissions (platform_apis_realm.cpp)
     platformRealm_ = installPlatformApis(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
@@ -1323,7 +1379,7 @@ void ScriptContext::setupGlobals() {
                                                   if (opaqueOrigin_) {
                                                       domBindings_->raise("SecurityError", "Access to indexedDB is denied for this document.");
                                                   }
-                                                  return storageOrigin_;
+                                                  return std::string();
                                               },
                                               [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
     // crypto.subtle, SubtleCrypto and CryptoKey (webcrypto_bindings.cpp)
@@ -1596,16 +1652,10 @@ void ScriptContext::setupWindowGlobals() {
     // ("(self.__next_f=self.__next_f||[]).push(...)"), and its Flight client
     // needs a real Array (it calls forEach and replaces push)
     
-    // localStorage: the origin's area, kept on disk by the browser
-    // (setPageUrl picks the origin); sessionStorage: this page's own, in memory
-    opaqueStorage_ = std::make_unique<StorageArea>();
-    auto* localStorageObj = keep(makeWebStorage(vm_, [this]() -> StorageArea* {
-        StorageArea* area = localStorageFor(storageOrigin_);
-        return area ? area : opaqueStorage_.get();
-    }));
-    // (updateOrigin() shares the one of a frame around with the same origin)
-    if (!sessionStorage_) sessionStorage_ = std::make_shared<StorageArea>();
-    auto* sessionStorageObj = keep(makeWebStorage(vm_, [this]() { return sessionStorage_.get(); }));
+    // localStorage and sessionStorage: whose they are the browser knows (page_services.hpp)
+    const auto host = [this]() -> WebStorageHost& { return webStorage(); };
+    auto* localStorageObj = keep(makeWebStorage(vm_, StorageKind::Local, host));
+    auto* sessionStorageObj = keep(makeWebStorage(vm_, StorageKind::Session, host));
     {
         // Storage, and the entries as properties of the two
         CellHeap::Hold hold;
@@ -1624,6 +1674,7 @@ void ScriptContext::setupWindowGlobals() {
     vm_->setGlobal("sessionStorage", Value::object(sessionStorageObj));
     windowObj->set("localStorage", Value::object(localStorageObj));
     windowObj->set("sessionStorage", Value::object(sessionStorageObj));
+    domBindings_->setStorageObjects(localStorageObj, sessionStorageObj);
     
     // history: with location (setupLocationAndHistory)
     

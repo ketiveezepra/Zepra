@@ -2,51 +2,63 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file platform_apis_hub.cpp
- * @brief BroadcastChannel routing and the Web Locks lock manager for every
- *        realm of the process (see platform_apis_hub.hpp)
+ * @brief BroadcastChannel routing, the Web Locks lock manager and the text
+ *        clipboard (see platform_apis_hub.hpp)
  */
 
 #include "scripting/platform_apis_hub.hpp"
-#include "scripting/web_storage.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 namespace Zepra::WebCore {
 
-PlatformHub& PlatformHub::instance() {
-    static PlatformHub* hub = new PlatformHub();
-    return *hub;
-}
-
-uint64_t PlatformHub::addClient(PlatformClient* client) {
-    const uint64_t id = nextId_++;
-    clients_[id] = client;
+uint64_t PlatformHub::addClient(PlatformClient* client, std::string name) {
+    const uint64_t id = nextClient_++;
+    Client& added = clients_[id];
+    added.realm = client;
+    added.name = std::move(name);
     return id;
 }
 
-std::string PlatformHub::clientName(uint64_t client) { return "zepra-client-" + std::to_string(client); }
-
-PlatformClient* PlatformHub::clientOf(uint64_t id) const {
+PlatformHub::Client* PlatformHub::clientOf(uint64_t id) {
     auto it = clients_.find(id);
-    return it == clients_.end() ? nullptr : it->second;
+    return it == clients_.end() ? nullptr : &it->second;
 }
 
-void PlatformHub::removeClient(uint64_t client) {
-    if (!clients_.erase(client)) return;
-    channels_.erase(std::remove_if(channels_.begin(), channels_.end(),
-                                   [client](const Channel& c) { return c.client == client; }),
-                    channels_.end());
-    std::vector<std::string> changed;
-    for (auto& entry : locks_) {
-        LockSet& set = entry.second;
-        const size_t before = set.held.size() + set.queue.size();
-        auto gone = [client](const LockRecord& r) { return r.client == client; };
-        set.held.erase(std::remove_if(set.held.begin(), set.held.end(), gone), set.held.end());
-        set.queue.erase(std::remove_if(set.queue.begin(), set.queue.end(), gone), set.queue.end());
-        if (set.held.size() + set.queue.size() != before) changed.push_back(entry.first);
+const PlatformHub::Client* PlatformHub::clientOf(uint64_t id) const {
+    auto it = clients_.find(id);
+    return it == clients_.end() ? nullptr : &it->second;
+}
+
+void PlatformHub::removeClients(const std::vector<uint64_t>& clients) {
+    // Everything of all of them goes before anything is granted
+    std::set<Place> freed;
+    for (uint64_t id : clients) {
+        const Client* gone = clientOf(id);
+        if (!gone) continue;
+        const auto ofClient = [id](const auto& entry) { return entry.client == id; };
+        std::set<Place> channelPlaces;
+        for (const auto& [channel, place] : gone->channels) channelPlaces.insert(place->first);
+        for (const Place& name : channelPlaces) {
+            const auto place = channels_.find(name);
+            std::erase_if(place->second, ofClient);
+            if (place->second.empty()) channels_.erase(place);
+        }
+        std::set<Place> lockPlaces;
+        for (const auto& [request, place] : gone->locks) lockPlaces.insert(place->first);
+        for (const Place& name : lockPlaces) {
+            LockQueue& queue = locks_.find(name)->second;
+            std::erase_if(queue.held, ofClient);
+            std::erase_if(queue.waiting, ofClient);
+        }
+        freed.merge(lockPlaces);
+        clients_.erase(id);
     }
-    for (const std::string& key : changed) processQueue(key);
+    std::vector<Answer> answers;
+    for (const Place& name : freed) grantNext(locks_.find(name), answers);
+    send(answers);
 }
 
 // ---------------------------------------------------------------------------
@@ -54,38 +66,42 @@ void PlatformHub::removeClient(uint64_t client) {
 // ---------------------------------------------------------------------------
 
 uint64_t PlatformHub::openChannel(uint64_t client, const std::string& key, const std::string& name) {
-    if (!clientOf(client)) return 0;
-    Channel channel;
-    channel.id = nextId_++;
-    channel.client = client;
-    channel.key = key;
-    channel.name = name;
-    channels_.push_back(std::move(channel));
-    return channels_.back().id;
+    Client* owner = clientOf(client);
+    if (!owner) return 0;
+    const uint64_t id = owner->nextId++;
+    const auto place = channels_.try_emplace(Place(key, name)).first;
+    place->second.push_back({client, id});
+    owner->channels.emplace(id, place);
+    return id;
 }
 
 void PlatformHub::closeChannel(uint64_t client, uint64_t channel) {
-    channels_.erase(std::remove_if(channels_.begin(), channels_.end(),
-                                   [&](const Channel& c) { return c.id == channel && c.client == client; }),
-                    channels_.end());
+    Client* owner = clientOf(client);
+    if (!owner) return;
+    const auto open = owner->channels.find(channel);
+    if (open == owner->channels.end()) return;
+    const Channels::iterator place = open->second;
+    owner->channels.erase(open);
+    std::erase_if(place->second, [&](const ChannelRef& c) { return c.client == client && c.id == channel; });
+    if (place->second.empty()) channels_.erase(place);
+}
+
+size_t PlatformHub::openChannels(uint64_t client) const {
+    const Client* owner = clientOf(client);
+    return owner ? owner->channels.size() : 0;
 }
 
 bool PlatformHub::postToChannel(uint64_t client, uint64_t channel, const ClonedMessage& message,
                                 const std::string& origin) {
-    auto sender = std::find_if(channels_.begin(), channels_.end(),
-                               [&](const Channel& c) { return c.id == channel && c.client == client; });
-    if (sender == channels_.end()) return false;
+    const Client* sender = clientOf(client);
+    if (!sender) return false;
+    const auto open = sender->channels.find(channel);
+    if (open == sender->channels.end()) return false;
     // The destinations as they are now: a client's answer must not change the walk
-    std::vector<std::pair<uint64_t, uint64_t>> destinations;   // client, channel
-    for (const Channel& c : channels_) {
-        if (c.id != sender->id && c.key == sender->key && c.name == sender->name) {
-            destinations.emplace_back(c.client, c.id);
-        }
-    }
-    for (const auto& destination : destinations) {
-        if (PlatformClient* target = clientOf(destination.first)) {
-            target->channelMessage(destination.second, message, origin);
-        }
+    const std::vector<ChannelRef> destinations = open->second->second;
+    for (const ChannelRef& to : destinations) {
+        if (to.client == client && to.id == channel) continue;
+        if (const Client* target = clientOf(to.client)) target->realm->channelMessage(to.id, message, origin);
     }
     return true;
 }
@@ -94,122 +110,105 @@ bool PlatformHub::postToChannel(uint64_t client, uint64_t channel, const ClonedM
 // Web Locks
 // ---------------------------------------------------------------------------
 
-// Web Locks "grantable", the held locks' part: an exclusive request needs no
-// held lock of its name, a shared one no exclusive held lock of its name.
-// `queuedBefore` is the number of waiting requests of that name ahead of it:
-// a request is only served when it is first in its name's queue.
-bool PlatformHub::grantable(const LockSet& set, const LockRecord& request, size_t queuedBefore) {
-    if (queuedBefore > 0) return false;
-    for (const LockRecord& held : set.held) {
-        if (held.name != request.name) continue;
-        if (!request.shared || !held.shared) return false;
-    }
-    return true;
+namespace {
+
+/// Web Locks "grantable", for the request that is first in its name's queue:
+/// an exclusive one needs no held lock, a shared one no exclusive held lock
+template <class Records>
+bool grantable(const Records& held, bool shared) {
+    return held.empty() || (shared && held.front().shared);
 }
 
-void PlatformHub::processQueue(const std::string& key) {
-    auto found = locks_.find(key);
-    if (found == locks_.end()) return;
-    LockSet& set = found->second;
-    std::vector<LockRecord> granted;
-    std::vector<std::string> blocked;   // names with a request that still waits
-    for (auto it = set.queue.begin(); it != set.queue.end();) {
-        const bool waitsBehind = std::find(blocked.begin(), blocked.end(), it->name) != blocked.end();
-        if (grantable(set, *it, waitsBehind ? 1 : 0)) {
-            set.held.push_back(*it);
-            granted.push_back(*it);
-            it = set.queue.erase(it);
-        } else {
-            if (!waitsBehind) blocked.push_back(it->name);
-            ++it;
-        }
+} // namespace
+
+void PlatformHub::grantNext(Locks::iterator place, std::vector<Answer>& answers) {
+    LockQueue& queue = place->second;
+    while (!queue.waiting.empty() && grantable(queue.held, queue.waiting.front().shared)) {
+        LockRecord& granted = queue.held.emplace_back(queue.waiting.front());
+        granted.order = nextOrder_++;
+        queue.waiting.pop_front();
+        answers.push_back({granted.client, granted.id, LockAnswer::Granted});
     }
-    if (set.held.empty() && set.queue.empty()) locks_.erase(found);
-    for (const LockRecord& lock : granted) {
-        if (PlatformClient* client = clientOf(lock.client)) client->lockAnswer(lock.id, LockAnswer::Granted);
+    if (queue.held.empty() && queue.waiting.empty()) locks_.erase(place);
+}
+
+// Comes last in every operation: a client may be gone after any answer
+void PlatformHub::send(const std::vector<Answer>& answers) {
+    for (const Answer& answer : answers) {
+        if (const Client* client = clientOf(answer.client)) client->realm->lockAnswer(answer.request, answer.answer);
     }
 }
 
 uint64_t PlatformHub::requestLock(uint64_t client, const std::string& key, const std::string& name, bool shared,
                                   bool ifAvailable, bool steal) {
-    PlatformClient* requester = clientOf(client);
+    Client* requester = clientOf(client);
     if (!requester) return 0;
-    LockRecord request;
-    request.id = nextId_++;
-    request.client = client;
-    request.name = name;
-    request.shared = shared;
-    LockSet& set = locks_[key];
+    const uint64_t id = requester->nextId++;
+    std::vector<Answer> answers;
+    const auto place = locks_.try_emplace(Place(key, name)).first;
+    LockQueue& queue = place->second;
 
     if (steal) {
         // The held locks of that name are broken, and the request goes
         // ahead of everything that waits for the name
-        std::vector<LockRecord> broken;
-        for (auto it = set.held.begin(); it != set.held.end();) {
-            if (it->name == name) {
-                broken.push_back(*it);
-                it = set.held.erase(it);
-            } else {
-                ++it;
-            }
+        for (const LockRecord& broken : queue.held) {
+            if (Client* holder = clientOf(broken.client)) holder->locks.erase(broken.id);
+            answers.push_back({broken.client, broken.id, LockAnswer::Stolen});
         }
-        auto first = std::find_if(set.queue.begin(), set.queue.end(),
-                                  [&](const LockRecord& r) { return r.name == name; });
-        set.queue.insert(first, request);
-        for (const LockRecord& lock : broken) {
-            if (PlatformClient* holder = clientOf(lock.client)) holder->lockAnswer(lock.id, LockAnswer::Stolen);
-        }
-        processQueue(key);
-        return request.id;
+        queue.held.clear();
+    } else if (ifAvailable && !(queue.waiting.empty() && grantable(queue.held, shared))) {
+        send({{client, id, LockAnswer::NotAvailable}});
+        return id;
     }
 
-    if (ifAvailable) {
-        const size_t queuedBefore = static_cast<size_t>(std::count_if(
-            set.queue.begin(), set.queue.end(), [&](const LockRecord& r) { return r.name == name; }));
-        if (grantable(set, request, queuedBefore)) {
-            set.held.push_back(request);
-            requester->lockAnswer(request.id, LockAnswer::Granted);
-        } else {
-            if (set.held.empty() && set.queue.empty()) locks_.erase(key);
-            requester->lockAnswer(request.id, LockAnswer::NotAvailable);
-        }
-        return request.id;
-    }
-
-    set.queue.push_back(request);
-    processQueue(key);
-    return request.id;
+    requester->locks.emplace(id, place);
+    const LockRecord request{client, id, shared, nextOrder_++};
+    if (steal) queue.waiting.push_front(request);
+    else queue.waiting.push_back(request);
+    grantNext(place, answers);
+    send(answers);
+    return id;
 }
 
 void PlatformHub::releaseLock(uint64_t client, uint64_t request) {
-    for (auto& entry : locks_) {
-        LockSet& set = entry.second;
-        auto match = [&](const LockRecord& r) { return r.id == request && r.client == client; };
-        auto held = std::find_if(set.held.begin(), set.held.end(), match);
-        auto queued = std::find_if(set.queue.begin(), set.queue.end(), match);
-        if (held == set.held.end() && queued == set.queue.end()) continue;
-        if (held != set.held.end()) set.held.erase(held);
-        else set.queue.erase(queued);
-        const std::string key = entry.first;   // processQueue may erase the entry
-        processQueue(key);
-        return;
-    }
+    Client* owner = clientOf(client);
+    if (!owner) return;
+    const auto known = owner->locks.find(request);
+    if (known == owner->locks.end()) return;
+    const Locks::iterator place = known->second;
+    owner->locks.erase(known);
+    const auto match = [&](const LockRecord& r) { return r.client == client && r.id == request; };
+    std::erase_if(place->second.held, match);
+    std::erase_if(place->second.waiting, match);
+    std::vector<Answer> answers;
+    grantNext(place, answers);
+    send(answers);
+}
+
+size_t PlatformHub::locksOf(uint64_t client) const {
+    const Client* owner = clientOf(client);
+    return owner ? owner->locks.size() : 0;
 }
 
 LockSnapshot PlatformHub::queryLocks(const std::string& key) const {
-    LockSnapshot snapshot;
-    auto found = locks_.find(key);
-    if (found == locks_.end()) return snapshot;
-    auto info = [](const LockRecord& r) {
-        LockInfo i;
-        i.name = r.name;
-        i.shared = r.shared;
-        i.clientId = clientName(r.client);
-        return i;
+    using Ordered = std::vector<std::pair<uint64_t, LockInfo>>;
+    Ordered held, pending;
+    const auto add = [this](Ordered& list, const std::string& name, const LockRecord& r) {
+        const Client* client = clientOf(r.client);
+        list.push_back({r.order, {name, r.shared, client ? client->name : std::string()}});
     };
-    for (const LockRecord& r : found->second.held) snapshot.held.push_back(info(r));
-    for (const LockRecord& r : found->second.queue) snapshot.pending.push_back(info(r));
-    return snapshot;
+    for (auto it = locks_.lower_bound(Place(key, "")); it != locks_.end() && it->first.first == key; ++it) {
+        for (const LockRecord& r : it->second.held) add(held, it->first.second, r);
+        for (const LockRecord& r : it->second.waiting) add(pending, it->first.second, r);
+    }
+    const auto inOrder = [](Ordered& list) {
+        std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<LockInfo> infos;
+        infos.reserve(list.size());
+        for (auto& entry : list) infos.push_back(std::move(entry.second));
+        return infos;
+    };
+    return {inOrder(held), inOrder(pending)};
 }
 
 // ---------------------------------------------------------------------------
@@ -221,9 +220,8 @@ void PlatformHub::setOnline(bool online) {
     online_ = online;
     std::vector<uint64_t> ids;
     for (const auto& entry : clients_) ids.push_back(entry.first);
-    std::sort(ids.begin(), ids.end());
     for (uint64_t id : ids) {
-        if (PlatformClient* client = clientOf(id)) client->onlineChanged(online);
+        if (const Client* client = clientOf(id)) client->realm->onlineChanged(online);
     }
 }
 
@@ -248,25 +246,6 @@ ClipboardRead PlatformHub::readClipboard(const std::string& key, const std::stri
     if (!allowed && current != clipboardText_) return ClipboardRead::Denied;
     text = std::move(current);
     return ClipboardRead::Ok;
-}
-
-StorageEstimate PlatformHub::storageEstimate(const std::string& origin) const {
-    if (storageEstimator_) return storageEstimator_(origin);
-    StorageEstimate estimate;
-    estimate.quota = StorageArea::kDefaultQuota;
-    if (StorageArea* area = localStorageFor(origin)) estimate.usage = area->usedBytes();
-    return estimate;
-}
-
-void PlatformHub::resetForTesting() {
-    channels_.clear();
-    locks_.clear();
-    online_ = true;
-    clipboard_ = {};
-    clipboardWritten_ = false;
-    clipboardKey_.clear();
-    clipboardText_.clear();
-    storageEstimator_ = nullptr;
 }
 
 bool isSecureContextUrl(const std::string& url) {

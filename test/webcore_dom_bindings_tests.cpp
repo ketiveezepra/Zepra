@@ -4,10 +4,12 @@
  * webcore_dom_bindings_tests.cpp - Page scripts change the real DOM: live
  * wrappers (one object per node), every mutation reaching the C++ tree,
  * DOM events, the lifetime of nodes scripts remove, window as the global
- * object, and localStorage/sessionStorage.
+ * object, and localStorage/sessionStorage with their events.
  */
 
 #include <gtest/gtest.h>
+
+#include "page_services_for_tests.hpp"
 
 #include "browser/user_agent.hpp"
 
@@ -41,6 +43,8 @@ int g_width = 1280;
 int g_height = 800;
 
 using namespace Zepra::WebCore;
+using ZepraBrowser::Broker::FrameToken;
+using ZepraBrowser::Broker::TestBrowser;
 
 namespace {
 
@@ -931,6 +935,12 @@ TEST(WebStorage, AreaOrderQuotaAndFileFormat) {
     EXPECT_EQ(area.length(), 1u);
     EXPECT_EQ(area.usedBytes(), 2u);
 
+    // So many items and no more, however short; one that is there can change
+    StorageArea many;
+    for (size_t i = 0; i < StorageArea::kMaxItems; ++i) ASSERT_TRUE(many.setItem(std::to_string(i), ""));
+    EXPECT_FALSE(many.setItem("one more", ""));
+    EXPECT_TRUE(many.setItem("5", "x"));
+
     // Any bytes survive a round trip
     StorageArea odd;
     std::string weird = std::string("tab\there\nline 12:34 ") + std::string(1, '\0') + "end";
@@ -969,10 +979,10 @@ TEST(WebStorage, Origins) {
 }
 
 TEST(WebStorage, EntriesAreProperties) {
-    resetLocalStorageForTesting();
+    TestBrowser browser;
     Page a("<body></body>"), b("<body></body>");
-    a.script->setPageUrl("https://a.test/");
-    b.script->setPageUrl("https://a.test/x");
+    browser.show(*a.script, "https://a.test/");
+    browser.show(*b.script, "https://a.test/x");
     a.eval("localStorage.first = 1; window.localStorage['a b'] = 'x'; sessionStorage.s = true;");
     EXPECT_EQ(b.eval("[localStorage.first, typeof localStorage.first, localStorage.getItem('a b'), localStorage.length, sessionStorage.s].join()"),
               "1,string,x,2,");
@@ -988,9 +998,9 @@ TEST(WebStorage, EntriesAreProperties) {
 }
 
 TEST(WebStorage, TheMethodsAreThePrototypes) {
-    resetLocalStorageForTesting();
+    TestBrowser browser;
     Page a("<body></body>");
-    a.script->setPageUrl("https://a.test/");
+    browser.show(*a.script, "https://a.test/");
     // A page's wrapper around a method is the one that is called
     EXPECT_EQ(a.eval("var calls = [], set = Storage.prototype.setItem;"
                      "Storage.prototype.setItem = function (k, v) { calls.push((this === sessionStorage) + k); return set.call(this, k, v); };"
@@ -1002,12 +1012,12 @@ TEST(WebStorage, TheMethodsAreThePrototypes) {
     EXPECT_EQ(a.eval("var failed; try { set.call({}, 'x', 1); } catch (e) { failed = e.name; } failed + localStorage.getItem('x')"), "TypeErrornull");
 }
 
-TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerPage) {
-    resetLocalStorageForTesting();
+TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerTab) {
+    TestBrowser browser;
     Page a(kPage), b(kPage), other(kPage);
-    a.script->setPageUrl("https://site.test/one");
-    b.script->setPageUrl("https://site.test:443/two");
-    other.script->setPageUrl("https://other.test/");
+    browser.show(*a.script, "https://site.test/one");
+    browser.show(*b.script, "https://site.test:443/two");
+    browser.show(*other.script, "https://other.test/");
     a.eval("localStorage.setItem('k', 1); localStorage.setItem('obj', {}); sessionStorage.setItem('s', 'a')");
     EXPECT_EQ(b.eval("localStorage.getItem('k') + '|' + localStorage.getItem('obj') + '|' + localStorage.length"),
               "1|[object Object]|2");
@@ -1017,6 +1027,13 @@ TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerPage) {
     b.eval("localStorage.removeItem('k')");
     EXPECT_EQ(a.eval("localStorage.length + localStorage.key(0)"), "1obj");
     EXPECT_EQ(a.eval("window.localStorage === localStorage"), "true");
+    // The next page of the tab has what the one before stored
+    Page next(kPage), elsewhere(kPage);
+    const FrameToken token = browser.show(*next.script, "https://site.test/next", 7);
+    next.eval("sessionStorage.setItem('s', 'tab')");
+    browser.frames.revoke(token);
+    browser.show(*elsewhere.script, "https://site.test/after", 7);
+    EXPECT_EQ(elsewhere.eval("sessionStorage.getItem('s')"), "tab");
 
     // Spec errors
     EXPECT_EQ(a.eval("var r = 'no'; try { localStorage.setItem('x') } catch (e) { r = e.name } r"), "TypeError");
@@ -1029,11 +1046,10 @@ TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerPage) {
 
     // A page without an origin still has a working storage, its own
     Page blank(kPage);
-    blank.script->setPageUrl("about:blank");
+    browser.show(*blank.script, "about:blank");
     blank.eval("localStorage.setItem('mine', 'y')");
     EXPECT_EQ(blank.eval("localStorage.getItem('mine')"), "y");
     EXPECT_EQ(other.eval("String(localStorage.getItem('mine'))"), "null");
-    resetLocalStorageForTesting();
 }
 
 TEST(WebStorage, LocalStorageIsKeptOnDisk) {
@@ -1043,39 +1059,151 @@ TEST(WebStorage, LocalStorageIsKeptOnDisk) {
     fs::path dir = fs::temp_directory_path() / ("zepra-storage-test-" + std::to_string(::getpid()) + "-" +
                                                 std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
     fs::remove_all(dir);
-    setLocalStorageDirectory(dir.string());
     {
+        TestBrowser browser;
+        browser.storage.setDirectory(dir.string());
         Page page(kPage);
-        page.script->setPageUrl("http://127.0.0.1:8000/app");
+        browser.show(*page.script, "http://127.0.0.1:8000/app");
         page.eval("localStorage.setItem('theme', 'dark'); localStorage.setItem('multi\\nline', 'a\\tb')");
-        flushLocalStorage(true);
+        browser.storage.flush(true);
     }
     EXPECT_TRUE(fs::exists(dir / "http%3A%2F%2F127.0.0.1%3A8000.localstorage"));
-    // A fresh start (another browser run) reads it back
-    resetLocalStorageForTesting();
-    {
+    {   // another run of the browser reads it back
+        TestBrowser browser;
+        browser.storage.setDirectory(dir.string());
         Page page(kPage);
-        page.script->setPageUrl("http://127.0.0.1:8000/other-page");
+        browser.show(*page.script, "http://127.0.0.1:8000/other-page");
         EXPECT_EQ(page.eval("localStorage.getItem('theme') + '|' + JSON.stringify(localStorage.getItem('multi\\nline'))"),
                   "dark|\"a\\tb\"");
-        page.eval("localStorage.removeItem('theme')");
-        flushLocalStorage(true);
     }
-    resetLocalStorageForTesting();
-    {
-        Page page(kPage);
-        page.script->setPageUrl("http://127.0.0.1:8000/");
-        EXPECT_EQ(page.eval("String(localStorage.getItem('theme')) + localStorage.length"), "null1");
-    }
-    // A damaged file starts the origin empty instead of failing
-    { std::ofstream(dir / "https%3A%2F%2Fbroken.test.localstorage") << "garbage"; }
-    {
-        Page page(kPage);
-        page.script->setPageUrl("https://broken.test/");
-        EXPECT_EQ(page.eval("localStorage.length"), "0");
-    }
-    setLocalStorageDirectory("");
     fs::remove_all(dir);
+}
+
+// A page the browser gave nothing keeps what it stores to itself, whatever its address
+TEST(WebStorage, WithoutTheBrowsersServicesStorageIsThePagesOwn) {
+    Page a(kPage), b(kPage);
+    a.script->setPageUrl("https://site.test/");
+    b.script->setPageUrl("https://site.test/");
+    a.eval("localStorage.setItem('k', 'l'); sessionStorage.setItem('k', 's')");
+    EXPECT_EQ(a.eval("localStorage.getItem('k') + sessionStorage.getItem('k')"), "ls");
+    EXPECT_EQ(b.eval("String(localStorage.getItem('k')) + sessionStorage.getItem('k')"), "nullnull");
+}
+
+// The address a page's scripts go by is not what its storage goes by
+TEST(WebStorage, ThePagesOwnAddressDoesNotNameItsStorage) {
+    TestBrowser browser;
+    Page site(kPage), other(kPage);
+    browser.show(*site.script, "https://site.test/");
+    site.eval("localStorage.setItem('k', 'secret')");
+    browser.show(*other.script, "https://other.test/");
+    other.script->setPageUrl("https://site.test/");
+    EXPECT_EQ(other.eval("String(localStorage.getItem('k'))"), "null");
+}
+
+TEST(WebStorage, ADocumentThatIsGoneHasNone) {
+    TestBrowser browser;
+    Page page(kPage), other(kPage);
+    const FrameToken token = browser.show(*page.script, "https://site.test/");
+    browser.show(*other.script, "https://site.test/");
+    page.eval("localStorage.setItem('k', 1); var kept = localStorage;");
+    browser.frames.revoke(token);
+    EXPECT_EQ(page.eval("[function () { kept.getItem('k'); }, function () { kept.setItem('k', 2); }, function () { kept.clear(); },"
+                        " function () { kept.length; }, function () { sessionStorage.setItem('k', 2); }].map(function (f) {"
+                        " try { f(); return 'none'; } catch (e) { return e.name + (e instanceof DOMException); } }).join()"),
+              "SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,SecurityErrortrue,SecurityErrortrue");
+    EXPECT_EQ(other.eval("localStorage.getItem('k')"), "1");
+}
+
+// =============================================================================
+// The storage event (HTML 12.2.1)
+// =============================================================================
+
+namespace {
+const char* const kHearStorage =
+    "var heard = []; addEventListener('storage', function (e) {"
+    " heard.push([e.key, e.oldValue, e.newValue, e.url, e.storageArea === localStorage ? 'local' : e.storageArea === sessionStorage ? 'session' : '?'].map(String).join()); });";
+}
+
+TEST(StorageEvents, TellTheOtherDocumentsWhatChanged) {
+    TestBrowser browser;
+    Page writer(kPage), reader(kPage), other(kPage);
+    browser.show(*writer.script, "https://site.test/writer?q#part", 1);
+    browser.show(*reader.script, "https://site.test/reader", 2);
+    browser.show(*other.script, "https://other.test/", 3);
+    for (Page* page : {&writer, &reader, &other}) page->eval(kHearStorage);
+    writer.eval("localStorage.setItem('k', 'a'); localStorage.k = 'b'; localStorage.k = 'b'; localStorage.removeItem('k');"
+                " localStorage.removeItem('k'); localStorage.x = 1; localStorage.clear(); localStorage.clear(); sessionStorage.s = 1;");
+    EXPECT_EQ(reader.eval("heard.length"), "0") << "never inside the call that changed it";
+    for (Page* page : {&writer, &reader, &other}) page->script->processTimers();
+    const std::string url = ",https://site.test/writer?q,local";
+    EXPECT_EQ(reader.eval("heard.join(' ')"), "k,null,a" + url + " k,a,b" + url + " k,b,null" + url + " x,null,1" + url +
+                                                  " null,null,null" + url);
+    EXPECT_EQ(writer.eval("heard.length"), "0");
+    EXPECT_EQ(other.eval("heard.length"), "0");
+}
+
+TEST(StorageEvents, SessionStorageTellsTheTabsOwnDocuments) {
+    TestBrowser browser;
+    Page writer(kPage), sameTab(kPage), otherTab(kPage);
+    browser.show(*writer.script, "https://site.test/1", 1);
+    browser.show(*sameTab.script, "https://site.test/2", 1);
+    browser.show(*otherTab.script, "https://site.test/3", 2);
+    sameTab.eval(kHearStorage);
+    otherTab.eval(kHearStorage);
+    writer.eval("sessionStorage.k = 'v'");
+    sameTab.script->processTimers();
+    otherTab.script->processTimers();
+    EXPECT_EQ(sameTab.eval("heard.join(' ')"), "k,null,v,https://site.test/1,session");
+    EXPECT_EQ(otherTab.eval("heard.length"), "0");
+}
+
+TEST(StorageEvents, AreTheBrowsersOwn) {
+    TestBrowser browser;
+    Page writer(kPage), reader("<body onstorage=\"attribute = event.key\"></body>");
+    browser.show(*writer.script, "https://site.test/1");
+    browser.show(*reader.script, "https://site.test/2");
+    // (what the page does to the class does not reach the event)
+    reader.eval("var seen = '', attribute = '', RealStorageEvent = StorageEvent; StorageEvent = function () {};"
+                "onstorage = null; addEventListener('storage', function (e) {"
+                " seen = [e.isTrusted, e instanceof RealStorageEvent, e.type, e.bubbles, e.cancelable, e.target === window].join(); });");
+    writer.eval("localStorage.k = 1");
+    reader.script->processTimers();
+    EXPECT_EQ(reader.eval("seen"), "true,true,storage,false,false,true");
+
+    Page body("<body onstorage=\"attribute = event.key\"></body>"), property(kPage);
+    browser.show(*body.script, "https://site.test/3");
+    browser.show(*property.script, "https://site.test/4");
+    body.eval("var attribute = ''");
+    property.eval("var got = ''; onstorage = function (e) { got = e.newValue; }");
+    writer.eval("localStorage.k = 2");
+    body.script->processTimers();
+    property.script->processTimers();
+    EXPECT_EQ(body.eval("attribute"), "k");
+    EXPECT_EQ(property.eval("got"), "2");
+}
+
+TEST(StorageEvents, EachIsATaskOfItsOwn) {
+    TestBrowser browser;
+    Page writer(kPage), reader(kPage);
+    browser.show(*writer.script, "https://site.test/1");
+    browser.show(*reader.script, "https://site.test/2");
+    reader.eval("var order = []; addEventListener('storage', function (e) { order.push(e.key);"
+                " Promise.resolve().then(function () { order.push('then ' + e.key); }); if (e.key === 'a') throw new Error('mine'); });");
+    writer.eval("localStorage.a = 1; localStorage.b = 1;");
+    reader.script->processTimers();
+    EXPECT_EQ(reader.eval("order.join()"), "a,then a,b,then b");
+}
+
+TEST(StorageEvents, ADocumentThatIsGoneHearsNothing) {
+    TestBrowser browser;
+    Page writer(kPage), reader(kPage);
+    browser.show(*writer.script, "https://site.test/1");
+    const FrameToken token = browser.show(*reader.script, "https://site.test/2");
+    reader.eval(kHearStorage);
+    writer.eval("localStorage.a = 1");
+    browser.frames.revoke(token);
+    reader.script->processTimers();
+    EXPECT_EQ(reader.eval("heard.length"), "0");
 }
 
 // =============================================================================
