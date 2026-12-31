@@ -604,6 +604,8 @@ TEST(ConsoleCompletionNames, GlobalsAndObjects) {
     auto label = page.script->completionNames({"label"});
     EXPECT_TRUE(hasName(label, "length"));
     EXPECT_TRUE(hasName(label, "toUpperCase"));
+    EXPECT_TRUE(hasName(page.script->completionNames({"navigator", "userAgent"}), "indexOf"));
+    EXPECT_TRUE(hasName(page.script->completionNames({"performance", "timing"}), "loadEventEnd"));
     EXPECT_TRUE(page.script->completionNames({"nothingHere"}).empty());
 }
 

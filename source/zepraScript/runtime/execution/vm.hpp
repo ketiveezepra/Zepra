@@ -362,12 +362,30 @@ public:
     size_t getCallDepth() const { return nativeDepth_ + heapDepth_; }
     
     /**
+     * @brief Whether a global of this name is the browser's own
+     *
+     * What native code and the browser's own scripts ("<zepra-...>") hand
+     * each other by a global name starting "__zepra", and what native code
+     * keeps by a name starting with a space, which no script can write. They
+     * are kept apart from the global object: setGlobal(), getGlobal() and
+     * those scripts' bare names reach them, a page's script does not, and a
+     * page's own variable of such a name is only the page's.
+     */
+    static bool isInternalName(const std::string& name) {
+        return !name.empty() && (name[0] == ' ' || (name[0] == '_' && name.size() > 7 && name.compare(0, 7, "__zepra") == 0));
+    }
+
+    /**
      * @brief Set a global variable
      *
      * With a global object attached (setGlobalObject), the global is that
      * object's property; otherwise it lives in the VM's own table.
      */
     void setGlobal(const std::string& name, Value value) {
+        if (isInternalName(name)) {
+            internals_[name] = value;
+            return;
+        }
         if (globalObject_) {
             globalObject_->set(name, value);
             return;
@@ -381,6 +399,10 @@ public:
      * Reads the stored value: an accessor on the global object is not run.
      */
     Value getGlobal(const std::string& name) const {
+        if (isInternalName(name)) {
+            auto internal = internals_.find(name);
+            return internal != internals_.end() ? internal->second : Value::undefined();
+        }
         auto lexical = lexicalGlobals_.find(name);
         if (lexical != lexicalGlobals_.end()) return lexical->second.value;
         auto it = globals_.find(name);
@@ -896,6 +918,7 @@ private:
     
     // Global variables (only those set before a global object is attached)
     std::unordered_map<std::string, Value> globals_;
+    std::unordered_map<std::string, Value> internals_;   // isInternalName()
     // The global object (a page's window), when the embedder attached one
     Object* globalObject_ = nullptr;
     Object* globalThis_ = nullptr;   // null: globalObject_

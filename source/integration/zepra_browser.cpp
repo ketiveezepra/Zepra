@@ -747,6 +747,7 @@ struct PageLoadResult {
     bool replayed = false;  // a parked background-tab page, shown now (history already has it)
     ZepraBrowser::FramePolicy::ContentPolicies policies;   // what its headers say about frames
     std::string referrer;   // its document.referrer
+    Zepra::WebCore::NavigationTiming timing;   // when its load's steps happened
 };
 static std::vector<PageLoadResult> g_loadResults;
 
@@ -7276,6 +7277,7 @@ void render() {
 
             // Apply loaded content to globals
             g_pageFrames[g_activeTabId].nextPolicies = std::move(result.policies);
+            g_pageFrames[g_activeTabId].nextTiming = result.timing;
             g_pageFrames[g_activeTabId].nextReferrer = result.error.empty() ? std::move(result.referrer) : std::string();
             g_currentUrl = loadedUrl;
             g_displayUrl = getDisplayUrl(loadedUrl);
@@ -8143,6 +8145,7 @@ void onSelectTab(int tabId) {
         g_isLoading = true;   // until the next frame commits it
         g_asyncLoadPending = true;
         parked->replayed = true;
+        if (parked->timing.responseEnd > 0) parked->timing.shift(steadyMs() - parked->timing.responseEnd);
         parked->navigationId = tab.navigationId;
         {
             std::lock_guard<std::mutex> lock(g_loadMutex);
@@ -8280,13 +8283,39 @@ static uint64_t beginTabNavigation(Tab& tab) {
 
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker);
 
+/// The Navigation Timing of a document asked for at `asked`, fetched from
+/// `started` on and answered by now
+static Zepra::WebCore::NavigationTiming timingOfDocument(double asked, double started, bool reload, const HttpResponse& resp) {
+    Zepra::WebCore::NavigationTiming t;
+    const auto& wire = resp.details.timings;
+    const double ended = steadyMs();
+    t.navigationStart = asked;
+    t.reload = reload;
+    t.status = resp.statusCode;
+    t.transferSize = resp.details.transferredBytes;
+    t.bodySize = resp.data.size();
+    t.responseEnd = ended;
+    const auto step = [&](double from, double ms) { return std::min(ended, from + std::max(0.0, ms)); };
+    // Steps that needed no work (a kept-alive connection) take no time where they would have been
+    t.fetchStart = step(started, wire.known ? wire.redirect : 0);
+    t.domainLookupStart = t.fetchStart;
+    t.domainLookupEnd = step(t.domainLookupStart, wire.dns);
+    t.connectStart = t.domainLookupEnd;
+    t.connectEnd = step(step(t.connectStart, wire.connect), wire.tls);
+    if (wire.tls >= 0) t.secureConnectionStart = step(t.connectStart, wire.connect);
+    t.requestStart = t.connectEnd;
+    t.responseStart = wire.known ? step(step(t.requestStart, wire.send), wire.wait) : ended;
+    return t;
+}
+
 // Fetches the document of a navigation on the navigation pool; the result
 // goes to g_loadResults for tab `tabId` (the frame loop shows or parks it)
 static void startDocumentFetch(const std::string& url, int tabId, std::optional<NavigationPost> postData,
                                const std::string& initiator, uint64_t navigationId,
                                std::shared_ptr<std::atomic<bool>> cancelled, bool revalidateDocument) {
     navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
-                          [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument]() {
+                          [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument,
+                           asked = steadyMs(), reload = g_reloadKeepsScroll || g_reloadBypassesCache]() {
         // Stopped, or another navigation started, before it began
         if (cancelled && cancelled->load()) return;
         HttpResponse resp;
@@ -8302,7 +8331,9 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
             options.headers.emplace_back("Content-Type", postData->contentType);
         } else if (revalidateDocument) {
         }
+        const double started = steadyMs();
         resp = httpRequest(url, options);
+        const auto timing = timingOfDocument(asked, started, reload, resp);
         
         // Prepare data
         std::string pendingTitle;
@@ -8347,6 +8378,7 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
             result.error = std::move(pendingError);
             result.policies = ZepraBrowser::FramePolicy::policiesOf(resp.headers);
             result.referrer = documentReferrer(resp);
+            result.timing = timing;
             {
                 using NK = Zepra::Networking::NetErrorKind;
                 using EK = ZepraBrowser::Security::ErrorKind;
@@ -8420,6 +8452,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     if (auto page = g_pageFrames.find(g_activeTabId); page != g_pageFrames.end()) {
         page->second.nextPolicies.clear();
         page->second.nextReferrer.clear();
+        page->second.nextTiming = {};
     }
     if (scriptPausedIn(g_activeTabId)) {
         std::optional<NavigationPost> posted;

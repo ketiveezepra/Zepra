@@ -2212,7 +2212,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     lazyRoot_ = nullptr;
     // Its first bytes take the line of the code it is in
     const uint32_t entryLine = currentLine_, entryColumn = currentColumn_;
-    if (source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
+    // The engine's and the browser's own scripts make built-in functions, which
+    // have no source text to show (ECMA-262 §20.2.3.5: NativeFunction)
+    const bool builtIn = sourceName_ && sourceName_->compare(0, 7, "<zepra-") == 0;   // no URL starts so
+    if (!builtIn && source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
     if (source.skipped) {
         // The lazy compile of the function around it jumped over its source
         std::shared_ptr<const LazyFunction> record;

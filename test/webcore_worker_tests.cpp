@@ -378,6 +378,23 @@ TEST(Workers, ModuleWorkersImport) {
     EXPECT_EQ(page.eval("got[0]"), "hi there 42 TypeError https://example.test/app/mod.js");
 }
 
+TEST(Workers, BrowserInternalsAreOutOfAWorkersReach) {
+    Page page;
+    page.files["/app/reach.js"] = R"JS(
+        var names = ['__zepraDefineGlobal', '__zepraReportThrown', '__zepraWorker', '__zepraPlatform', '__zepraWebSocketOpen',
+                     '__zepraBlobRegistry', ' import()', ' webSockets'];
+        var seen = names.filter(function (k) { return k in self; })
+          .concat(Object.getOwnPropertyNames(self).filter(function (k) { return /zepra| /i.test(k); }));
+        self.__zepraWorker = 'mine';
+        setTimeout(function (extra) {
+          postMessage([typeof __zepraDefineGlobal, __zepraWorker, extra, seen.length, seen].join('|'));
+        }, 0, 'timer');
+    )JS";
+    page.eval("var got = ''; var w = new Worker('/app/reach.js'); w.onmessage = function (e) { got = e.data; };");
+    EXPECT_TRUE(page.pumpUntil("got !== ''"));
+    EXPECT_EQ(page.eval("got"), "undefined|mine|timer|0|");
+}
+
 TEST(Workers, WorkerScopeHasTheWorkerApisAndNoDocument) {
     Page page;
     page.files["/app/scope.js"] = R"JS(

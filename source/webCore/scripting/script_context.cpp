@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
+#include <thread>
 #include <memory>
 #include <unordered_map>
 #include <cctype>
@@ -320,12 +321,18 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
 }
 } // namespace
 
+static double steadyNowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 extern const char* const kPlatformShims;
 extern const char* const kPermissionShims;   // window_open.cpp
 
 ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
-    timeOriginMs_ = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    timeOriginMs_ = steadyNowMs();
+    // A load nobody measured (a frame's, a page of the browser): its network steps took no time
+    timing_.navigationStart = timing_.fetchStart = timing_.domainLookupStart = timing_.domainLookupEnd = timing_.connectStart =
+        timing_.connectEnd = timing_.requestStart = timing_.responseStart = timing_.responseEnd = timing_.domLoading = timeOriginMs_;
     try {
         ownedVm_ = std::make_unique<Zepra::Runtime::VM>(nullptr);
         ownedVm_->setEmbedder(this);
@@ -372,6 +379,14 @@ ScriptContext::~ScriptContext() {
     if (domBindings_) domBindings_->setCanvases(nullptr);
     leavePipes();
     if (frames_) frames_->release();
+}
+
+void ScriptContext::setNavigationTiming(const NavigationTiming& timing) {
+    if (timing.navigationStart <= 0 || timing.navigationStart > steadyNowMs()) return;
+    const double domLoading = timing_.domLoading;
+    timing_ = timing;
+    timing_.domLoading = domLoading;
+    timeOriginMs_ = timing.navigationStart;
 }
 
 void ScriptContext::initialize(DOMDocument* document) {
@@ -921,8 +936,7 @@ void ScriptContext::runAnimationFrames() {
     // Intersection/resize observations are taken once per frame
     deliverObservations();
     if (animationFrameQueue_.empty()) return;
-    const double timestampMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now().time_since_epoch()).count() - timeOriginMs_;
+    const double timestampMs = steadyNowMs() - timeOriginMs_;
     // Callbacks requested while these run belong to the next frame
     std::vector<int> queue;
     queue.swap(animationFrameQueue_);
@@ -1015,7 +1029,8 @@ StorageArea* ScriptContext::localStorageArea() {
 
 void ScriptContext::setPageUrl(const std::string& url) {
     pageUrl_ = url.empty() ? "about:blank" : url;
-    setGlobal("__pageUrl__", url);
+    if (loadedUrl_.empty()) loadedUrl_ = url.substr(0, url.find('#'));   // (history.replaceState comes later)
+    setGlobal("__zepraPageUrl", url);
     updateOrigin();
     // navigator.locks, .storage and .clipboard are for secure contexts only
     platformPageUrlChanged(platformRealm_.get());
@@ -1035,7 +1050,10 @@ void ScriptContext::setWindowReference(const char* name) {
 void ScriptContext::fireDOMContentLoaded() {
     if (vm_ && domBindings_) {
         setDocumentReadiness("interactive");
+        const bool first = timing_.domContentLoadedEventStart == 0;
+        if (first) timing_.domContentLoadedEventStart = steadyNowMs();
         runTask([this] { domBindings_->fireEvent(document_, "DOMContentLoaded", true, false); }, "DOMContentLoaded listener");
+        if (first) timing_.domContentLoadedEventEnd = steadyNowMs();
     }
     // (one of them may end the page's frame)
     for (const auto& listener : std::vector<std::function<void()>>(domContentLoadedListeners_)) {
@@ -1057,7 +1075,18 @@ void ScriptContext::fireLoadEvent() {
 void ScriptContext::fireLoadEventNow() {
     if (vm_ && domBindings_) {
         setDocumentReadiness("complete");
+        // (the load's times are its first ones: document.open() after it is no new load)
+        const bool first = timing_.loadEventStart == 0;
+        if (first) timing_.loadEventStart = steadyNowMs();
         runTask([this] { domBindings_->fireEvent(nullptr, "load", false, false); }, "load listener");
+        if (first) {
+            timing_.loadEventEnd = steadyNowMs();
+            // The navigation entry is complete: its observers hear of it
+            if (const auto loaded = vm_->getGlobal("__zepraNavigationLoaded"); loaded.isObject() && loaded.asObject()->isFunction()) {
+                auto* fn = static_cast<Zepra::Runtime::Function*>(loaded.asObject());
+                runTask([&] { vm_->callTask(fn, Zepra::Runtime::Value::undefined(), {}); }, "observer callback");
+            }
+        }
     }
     completelyLoaded_ = true;
     for (const auto& listener : std::vector<std::function<void()>>(loadListeners_)) {
@@ -1160,6 +1189,7 @@ void ScriptContext::setupGlobals() {
         domBindings_ = std::make_unique<DOMBindings>(vm_, [this](const std::string& message) {
             emitConsole("error", message);
         });
+        domBindings_->setTimeOrigin(timeOriginMs_);
         domBindings_->setUncaughtHandler([this](const std::string&, const Zepra::Runtime::Value& thrown, bool muted) {
             return pageHandlesError(thrown, muted);
         });
@@ -1232,6 +1262,8 @@ void ScriptContext::setupGlobals() {
     if (!media.success) std::cerr << "[ScriptContext] media API failed to install: " << media.error << std::endl;
     ScriptResult streams = evaluate(MediaRegistry::streamShimSource(), "<zepra-media-source>");
     if (!streams.success) std::cerr << "[ScriptContext] MediaSource failed to install: " << streams.error << std::endl;
+    ScriptResult placed = evaluate(interfaceMembersScript(), "<zepra-interface-members>");
+    if (!placed.success) std::cerr << "[ScriptContext] interface members failed to move: " << placed.error << std::endl;
 }
 
 void ScriptContext::setupWindowGlobals() {
@@ -1345,6 +1377,7 @@ void ScriptContext::setupWindowGlobals() {
     navObj->set("vendor", Value::string(new String("")));
     navObj->set("language", Value::string(new String("en-US")));
     navObj->set("cookieEnabled", Value::boolean(true));
+    navObj->set("hardwareConcurrency", Value::number(std::max(1u, std::thread::hardware_concurrency())));
     vm_->setGlobal("navigator", Value::object(navObj));
     
     // 'window' — self-referencing global scope alias
@@ -1383,55 +1416,41 @@ void ScriptContext::setupWindowGlobals() {
         }, 1);
     windowObj->set("requestAnimationFrame", Value::object(rafFn));
 
-    // performance.now() — milliseconds since this page's script context began
+    // window.performance: the clock and the load's times. The interfaces over
+    // them (performance.timing, the navigation entry, marks) are script
+    // (window_interfaces_script.cpp), which takes `loadTimes` away.
     auto* performanceObj = new Object();
-    auto* perfNowFn = createNativeFunction("now",
+    performanceObj->set("now", Value::object(createNativeFunction("now",
         [this](Context*, const std::vector<Value>&) -> Value {
-            double now = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            return Value::number(now - timeOriginMs_);
-        }, 0);
-    performanceObj->set("now", Value::object(perfNowFn));
-    // performance.timeOrigin and the legacy performance.timing /
-    // performance.navigation (YouTube's ytcsi reads timing.responseStart on
-    // load and threw "Cannot read properties of undefined")
-    {
-        const double epochOriginMs = std::chrono::duration<double, std::milli>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        performanceObj->set("timeOrigin", Value::number(epochOriginMs));
-        auto* timing = new Object();
-        const double t = std::floor(epochOriginMs);
-        for (const char* key : {"navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd",
-                                "connectStart", "connectEnd", "requestStart", "responseStart",
-                                "responseEnd", "domLoading", "domInteractive",
-                                "domContentLoadedEventStart", "domContentLoadedEventEnd",
-                                "domComplete", "loadEventStart", "loadEventEnd"}) {
-            timing->set(key, Value::number(t));
-        }
-        for (const char* key : {"unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd",
-                                "secureConnectionStart"}) {
-            timing->set(key, Value::number(0));
-        }
-        performanceObj->set("timing", Value::object(timing));
-        auto* navigation = new Object();
-        navigation->set("type", Value::number(0));
-        navigation->set("redirectCount", Value::number(0));
-        performanceObj->set("navigation", Value::object(navigation));
-        // User Timing / Performance Timeline: accepted, nothing recorded
-        auto emptyList = [](Context*, const std::vector<Value>&) -> Value {
-            return Value::object(new Array());
-        };
-        auto noop = [](Context*, const std::vector<Value>&) -> Value { return Value::undefined(); };
-        performanceObj->set("mark", Value::object(createNativeFunction("mark", noop, 1)));
-        performanceObj->set("measure", Value::object(createNativeFunction("measure", noop, 1)));
-        performanceObj->set("clearMarks", Value::object(createNativeFunction("clearMarks", noop, 0)));
-        performanceObj->set("clearMeasures", Value::object(createNativeFunction("clearMeasures", noop, 0)));
-        performanceObj->set("clearResourceTimings", Value::object(createNativeFunction("clearResourceTimings", noop, 0)));
-        performanceObj->set("setResourceTimingBufferSize", Value::object(createNativeFunction("setResourceTimingBufferSize", noop, 1)));
-        performanceObj->set("getEntries", Value::object(createNativeFunction("getEntries", emptyList, 0)));
-        performanceObj->set("getEntriesByType", Value::object(createNativeFunction("getEntriesByType", emptyList, 1)));
-        performanceObj->set("getEntriesByName", Value::object(createNativeFunction("getEntriesByName", emptyList, 1)));
-    }
+            return Value::number(steadyNowMs() - timeOriginMs_);
+        }, 0)));
+    const double epochNowMs = std::chrono::duration<double, std::milli>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    performanceObj->set("timeOrigin", Value::number(epochNowMs - (steadyNowMs() - timeOriginMs_)));
+    performanceObj->set("loadTimes", Value::object(createNativeFunction("loadTimes",
+        [this](Context*, const std::vector<Value>&) -> Value {
+            // Milliseconds from the time origin; a step that has not happened is left out
+            auto* times = Zepra::Runtime::collectable(new Object());
+            const std::pair<const char*, double> steps[] = {
+                {"navigationStart", timing_.navigationStart}, {"fetchStart", timing_.fetchStart},
+                {"domainLookupStart", timing_.domainLookupStart}, {"domainLookupEnd", timing_.domainLookupEnd},
+                {"connectStart", timing_.connectStart}, {"connectEnd", timing_.connectEnd},
+                {"secureConnectionStart", timing_.secureConnectionStart}, {"requestStart", timing_.requestStart},
+                {"responseStart", timing_.responseStart}, {"responseEnd", timing_.responseEnd},
+                {"domLoading", timing_.domLoading}, {"domInteractive", timing_.domInteractive},
+                {"domContentLoadedEventStart", timing_.domContentLoadedEventStart},
+                {"domContentLoadedEventEnd", timing_.domContentLoadedEventEnd}, {"domComplete", timing_.domComplete},
+                {"loadEventStart", timing_.loadEventStart}, {"loadEventEnd", timing_.loadEventEnd}};
+            for (const auto& [name, at] : steps) {
+                if (at > 0) times->set(name, Value::number(std::max(0.0, at - timeOriginMs_)));
+            }
+            times->set("address", Value::string(Zepra::Runtime::collectable(new String(loadedUrl_))));
+            times->set("reload", Value::boolean(timing_.reload));
+            times->set("status", Value::number(timing_.status));
+            times->set("transferSize", Value::number(static_cast<double>(timing_.transferSize)));
+            times->set("bodySize", Value::number(static_cast<double>(timing_.bodySize)));
+            return Value::object(times);
+        }, 0)));
     windowObj->set("performance", Value::object(performanceObj));
     vm_->setGlobal("performance", Value::object(performanceObj));
 
@@ -2514,7 +2533,7 @@ const char* const kPlatformShims = R"JS(
   var d = document;
   var docProps = {
     domain: function () { return typeof location !== 'undefined' ? location.hostname : ''; },
-    baseURI: function () { var b = d.querySelector('base[href]'); return b ? b.href : (typeof __baseUrl__ === 'string' && __baseUrl__) || (typeof location !== 'undefined' ? location.href : ''); },
+    baseURI: function () { var b = d.querySelector('base[href]'); return b ? b.href : (typeof __zepraBaseUrl === 'string' && __zepraBaseUrl) || (typeof location !== 'undefined' ? location.href : ''); },
     forms: function () {
       // Also by name and id: document.forms.login
       var list = d.getElementsByTagName('form');
@@ -3301,13 +3320,16 @@ const char* const kPlatformShims = R"JS(
     if (typeof Document !== 'undefined') accessor(Document.prototype, 'styleSheets', function () { return sheetList(this); });
     if (typeof ShadowRoot !== 'undefined') accessor(ShadowRoot.prototype, 'styleSheets', function () { return sheetList(this); });
 
+    var setAdoptedStyles = typeof ShadowRoot !== 'undefined' && ShadowRoot.prototype.__zepraSetAdoptedStyles;
+    if (setAdoptedStyles) delete ShadowRoot.prototype.__zepraSetAdoptedStyles;
+    var adopters = new WeakMap();
     // An observable array (CSSOM 1 §6.8): push() and an indexed write adopt too
     var adoptedGetter = function () {
       var root = this;
-      if (!root.__zepraSetAdopted) root.adoptedStyleSheets = [];
+      if (!adopters.has(root)) root.adoptedStyleSheets = [];
       if (!root.__zepraAdoptedArray) {
         var array = (root.__zepraAdopted || []).slice();
-        var apply = function () { root.__zepraSetAdopted(array.filter(function (sheet) { return sheet; })); };
+        var apply = function () { adopters.get(root).call(root, array.filter(function (sheet) { return sheet; })); };
         Object.defineProperty(root, '__zepraAdoptedArray', { configurable: true, writable: true, value: new Proxy(array, {
           set: function (target, key, value) {
             if (typeof key === 'string' && /^\d+$/.test(key) && !(value instanceof CSSStyleSheet))
@@ -3339,11 +3361,11 @@ const char* const kPlatformShims = R"JS(
           if (at >= 0) pair.sheet._mirrors.splice(at, 1);
           if (pair.el.parentNode) pair.el.parentNode.removeChild(pair.el);
         });
-        if (!root.__zepraSetAdopted) Object.defineProperty(root, '__zepraSetAdopted', { value: adopt });
+        adopters.set(root, adopt);
         var mirrors = [];
-        if (typeof root.__zepraSetAdoptedStyles === 'function') {
+        if (setAdoptedStyles && root instanceof ShadowRoot) {
           // A shadow root keeps the text itself: its child nodes stay the page's
-          var refresh = function () { root.__zepraSetAdoptedStyles(list.map(function (sheet) { return sheet._text(); })); };
+          var refresh = function () { setAdoptedStyles.call(root, list.map(function (sheet) { return sheet._text(); })); };
           list.forEach(function (sheet) {
             var follower = { set textContent(css) { refresh(); } };
             sheet._mirrors.push(follower);
@@ -3736,7 +3758,9 @@ const char* const kPlatformShims = R"JS(
   }
 
   // DOMParser and XMLSerializer (Reddit). XML types are parsed as HTML.
-  if (!has('DOMParser') && document.implementation && document.implementation.__zepraParseHTML) {
+  var parseHTML = document.implementation && document.implementation.__zepraParseHTML;
+  if (parseHTML) delete Object.getPrototypeOf(document.implementation).__zepraParseHTML;
+  if (!has('DOMParser') && parseHTML) {
     var DOMParser = function DOMParser() {};
     DOMParser.prototype.parseFromString = function (text, type) {
       var supported = ['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
@@ -3746,7 +3770,7 @@ const char* const kPlatformShims = R"JS(
       }
       var markup = String(text);
       if (type !== 'text/html') markup = markup.replace(/^\s*<\?xml[^>]*\?>/i, '');
-      return document.implementation.__zepraParseHTML(markup, String(type));
+      return parseHTML.call(document.implementation, markup, String(type));
     };
     def('DOMParser', DOMParser);
   }
@@ -3925,7 +3949,7 @@ void ScriptContext::setupDocumentGlobals() {
         return !scriptingDisabled() && run(source, "<event handler>", &out).success;
     });
     domBindings_->installDocument(document_);
-    if (document_) vm_->setGlobal("__document_ref__", vm_->getGlobal("document"));
+    if (document_) vm_->setGlobal("__zepraDocument", vm_->getGlobal("document"));
     // <script> elements scripts insert run (script_elements.cpp)
     setupScriptElements();
 }
@@ -4103,7 +4127,8 @@ void ScriptContext::setInspectedNode(DOMNode* node) {
 }
 
 // Console autocomplete reads values without running page code: data
-// properties, and getters only when they are native (the DOM's)
+// properties, and getters only when they are the browser's (the DOM's, and
+// those its own scripts made, which have no source text)
 std::vector<std::string> ScriptContext::completionNames(const std::vector<std::string>& path) {
     using namespace Zepra::Runtime;
     std::vector<std::string> names;
@@ -4137,7 +4162,7 @@ std::vector<std::string> ScriptContext::completionNames(const std::vector<std::s
                 }
                 if (!desc->getter.isObject()) return false;
                 auto* getter = dynamic_cast<Function*>(desc->getter.asObject());
-                if (!getter || !getter->isNative()) return false;
+                if (!getter || !(getter->isNative() || (!getter->isBound() && getter->sourceText().empty()))) return false;
                 out = vm_->call(getter, base, {});
                 return true;
             }

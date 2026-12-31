@@ -315,6 +315,7 @@ struct PageFrames {
     std::vector<std::string> metaTexts;          ///< the <meta> policies in metaPolicies
     FramePolicy::ContentPolicies nextPolicies;   ///< of the answer the tab is about to show
     std::string nextReferrer;                    ///< document.referrer of that page
+    Zepra::WebCore::NavigationTiming nextTiming;   ///< when that page's load's steps happened
     const LayoutBox* placedRoot = nullptr;       ///< the layout its frames were last sized by
     uint64_t placedPass = 0;
 };
@@ -943,6 +944,7 @@ static void connectFrameScripts() {
         PageFrames& page = g_pageFrames[id];
         FramePolicy::ContentPolicies policies = std::move(page.nextPolicies);
         referrer = std::move(page.nextReferrer);
+        g_scriptContext->setNavigationTiming(std::exchange(page.nextTiming, {}));
         page = {};
         page.policies = std::move(policies);
         page.originKey = originKeyFor(g_currentUrl);

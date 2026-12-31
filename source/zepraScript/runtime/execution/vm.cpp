@@ -937,6 +937,13 @@ void VM::setGlobalObject(Object* object) {
 }
 
 bool VM::lookupGlobal(const std::string& name, Value& out) {
+    // (the compiler asks for " import()" by name, for any script's import(...))
+    if (isInternalName(name) && (name[0] == ' ' || isOwnScript(chunk_))) {
+        auto internal = internals_.find(name);
+        if (internal == internals_.end()) return false;
+        out = internal->second;
+        return true;
+    }
     auto lexical = lexicalGlobals_.find(name);
     if (lexical != lexicalGlobals_.end()) {
         if (!lexical->second.initialized) {
@@ -959,6 +966,10 @@ bool VM::lookupGlobal(const std::string& name, Value& out) {
 }
 
 bool VM::assignGlobal(const std::string& name, const Value& value, bool strict) {
+    if (isInternalName(name) && isOwnScript(chunk_)) {
+        internals_[name] = value;
+        return true;
+    }
     auto lexical = lexicalGlobals_.find(name);
     if (lexical != lexicalGlobals_.end()) {
         if (!lexical->second.initialized) {
@@ -3608,13 +3619,8 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
 Object* VM::defaultGeneratorPrototype(bool isAsync) {
     if (isAsync) return intrinsic(Intrinsic::AsyncGenerator);
     // %GeneratorFunction.prototype%.prototype, which the global object sets
-    // and a script cannot assign; the global name `Generator` is a script's
-    // to redefine, so it is only the fallback
-    Value value = intrinsic(Intrinsic::GeneratorFunction)->get("prototype");
-    if (!value.isObject()) {
-        Value ctor = getGlobal("Generator");
-        value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
-    }
+    // and a script cannot assign
+    const Value value = intrinsic(Intrinsic::GeneratorFunction)->get("prototype");
     // One per thread: each thread collects its own cells. Never destroyed
     static thread_local GCRoot<Object>* fallback = nullptr;
     if (!value.isObject() && !fallback) {
@@ -5324,6 +5330,7 @@ void VM::traceRoots(Tracer& tracer) const {
     }
     for (const String* name : typeofNames_) tracer.cell(name);
     tracer.mapValues(globals_);
+    tracer.mapValues(internals_);
     for (const auto& [_, lexical] : lexicalGlobals_) tracer.value(lexical.value);
     tracer.cell(globalObject_);
     tracer.cell(globalThis_);

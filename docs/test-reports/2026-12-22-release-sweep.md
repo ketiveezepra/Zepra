@@ -92,6 +92,8 @@ the figures above were taken.
   arrived. After that each reply of YouTube's media server was about 130 bytes with no media in it, and the player stopped
   when its buffer ran out. YouTube's integrity script had run by then, so the likely reason is that the server does not
   recognise the browser. Zepra does not try to get around that check.
+  Checked again on 2026-12-31: still so. The server's replies say "check pending" from the first one and "check required"
+  after 60 s of video. Chrome sending Zepra's User-Agent plays on, so it is not the name that is refused.
 - All 25 sites, loaded once more with these features: no crash. Two sites answered differently from the runs above: Bing
   showed a challenge page ("One last step") for the search, and Amazon.in opened. The many automated loads from one
   address that day may have caused the first.
