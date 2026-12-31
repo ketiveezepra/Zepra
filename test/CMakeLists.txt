@@ -1207,7 +1207,7 @@ if(TARGET page_services_for_tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMA
                                    ZEPRA_TEST_FOLDER="${CMAKE_CURRENT_SOURCE_DIR}")
         get_target_property(ZEPRA_REMOTE_PAGE_FOLDERS remote_page_tests INCLUDE_DIRECTORIES)
         target_include_directories(page_process_child_tests PRIVATE ${ZEPRA_REMOTE_PAGE_FOLDERS})
-        target_link_libraries(page_process_child_tests page_services_for_tests GTest::gtest GTest::gtest_main z pthread)
+        target_link_libraries(page_process_child_tests page_services_for_tests nxmedia GTest::gtest GTest::gtest_main z pthread)
         # The program's build is not this one's: the test says the program's
         target_link_options(page_process_child_tests PRIVATE LINKER:--wrap=_ZN5Zepra11PageProcess7buildIdB5cxx11Ev)
         add_dependencies(page_process_child_tests zepra_browser)

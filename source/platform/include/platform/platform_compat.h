@@ -54,6 +54,9 @@
 #  include <direct.h>     // _mkdir, _getcwd, _chdir
 #  include <sys/types.h>
 #  include <sys/stat.h>   // _stat, _fstat (available on MSVC)
+#  if defined(__MINGW32__)
+#    include <unistd.h>   // before usleep and others below are macros: it declares them
+#  endif
 
 // ---- POSIX function shims ----
 
