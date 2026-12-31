@@ -45,6 +45,7 @@ const char* webAnimationsScript() {
 (function (g) {
   var E = typeof Element !== 'undefined' ? Element.prototype : null;
   if (!E || typeof __zepraSetAnimatedStyle !== 'function') return;
+  var report = __zepraReportThrown;   // the browser's own: the page may replace reportError
   var setAnimated = __zepraSetAnimatedStyle;
   var now = function () { return (g.performance && performance.now) ? performance.now() : Date.now(); };
   var raf = g.requestAnimationFrame ? function (f) { return g.requestAnimationFrame(f); } : function (f) { return setTimeout(function () { f(now()); }, 16); };
@@ -924,7 +925,6 @@ const char* webAnimationsScript() {
       try { typeof fn === 'function' ? fn.call(this, ev) : fn.handleEvent(ev); } catch (e) { report(e); }
     }, this);
   };
-  function report(e) { if (typeof g.reportError === 'function') g.reportError(e); else setTimeout(function () { throw e; }); }
   // Updates the finished state (Web Animations 1 §4.4.15) and the styles
   Animation.prototype._update = function (synchronous) {
     this._checkFinished(synchronous);

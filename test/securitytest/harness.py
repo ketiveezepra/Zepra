@@ -11,12 +11,14 @@ import http.server
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
 
 
 class Request:
@@ -84,6 +86,64 @@ def html(body):
     return [("Content-Type", "text/html")], "<!DOCTYPE html><html><head><title>t</title></head><body>" + body + "</body></html>"
 
 
+def png(width, height):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress((b"\0" + b"\x20\x80\x20" * width) * height)) + chunk(b"IEND", b""))
+
+
+def wav():
+    samples = b"\x80" * 800
+    return (b"RIFF" + struct.pack("<I", 36 + len(samples)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) +
+            b"data" + struct.pack("<I", len(samples)) + samples)
+
+
+# Notes what every element and request ends with; `finish` posts it once all have, or after 12 s
+HELPERS = """
+    var got = {}, waiting = 0;
+    function settled(name, value) { if (!(name in got)) { got[name] = value; waiting--; } }
+    function element(tag, name, attributes) {
+        var e = document.createElement(tag);
+        waiting++;
+        e.onload = function () { settled(name, tag === 'img' ? 'load ' + e.naturalWidth : 'load'); };
+        e.onerror = function () { settled(name, 'error'); };
+        for (var key in attributes) e[key] = attributes[key];
+        (tag === 'img' ? document.body : document.head).appendChild(e);
+        return e;
+    }
+    function sound(name, url) {
+        var a = new Audio();
+        waiting++;
+        a.onloadedmetadata = function () { settled(name, 'load'); };
+        a.onerror = function () { settled(name, 'error'); };
+        a.src = url;
+        a.load();
+    }
+    function asked(name, promise) {
+        waiting++;
+        promise.then(function (value) { settled(name, value); }, function (e) { settled(name, 'refused ' + e.name); });
+    }
+    function xhr(name, url) {
+        var x = new XMLHttpRequest();
+        waiting++;
+        x.onload = function () { settled(name, x.responseText); };
+        x.onerror = function () { settled(name, 'error ' + x.status + x.responseText); };
+        try { x.open('GET', url); x.send(); } catch (e) { settled(name, 'refused ' + e.name); }
+    }
+    function text(response) { return response.text(); }
+    function finish(url, last) {
+        var left = 120, timer = setInterval(function () {
+            if (waiting > 0 && --left > 0) return;
+            clearInterval(timer);
+            last();
+            got.unsettled = waiting;
+            fetch(url, {method: 'POST', mode: 'no-cors', body: JSON.stringify(got)});
+        }, 100);
+    }
+"""
+
+
 class Display:
     def __enter__(self):
         for n in range(140, 200):
@@ -108,8 +168,9 @@ class Display:
         self.proc.wait()
 
 
-def browse(browser, display, url, finished, timeout=45, env=None):
-    """Opens `url` in a fresh profile until finished() or the timeout; returns the browser's log"""
+def browse(browser, display, url, finished, timeout=45, env=None, inside=()):
+    """Opens `url` in a fresh profile until finished() or the timeout; returns the browser's log.
+    `inside`: a command that becomes (exec) the one after it"""
     profile = tempfile.mkdtemp(prefix="zepra-security-")
     try:
         full = dict(os.environ, DISPLAY=display.name, HOME=profile, XDG_CONFIG_HOME=profile + "/config",
@@ -117,7 +178,7 @@ def browse(browser, display, url, finished, timeout=45, env=None):
         for name in ("config", "data", "cache"):
             os.mkdir(f"{profile}/{name}")
         with open(profile + "/browser.log", "w+b") as log:
-            proc = subprocess.Popen([browser, url], env=full, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen([*inside, browser, url], env=full, stdout=log, stderr=subprocess.STDOUT)
             deadline = time.time() + timeout
             while time.time() < deadline and proc.poll() is None and not finished():
                 time.sleep(0.1)

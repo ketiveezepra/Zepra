@@ -709,6 +709,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                     callbackStore_->deleteProperty("X" + std::to_string(id));
                     xhrInFlight_.erase(id);
                     state->id = 0;
+                    reportRefusal(response);
                     settleXhrNow(xhr, state, response);
                 }
                 return Value::undefined();
@@ -738,8 +739,16 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 return any ? str(found) : Value::null();
             });
             method("getAllResponseHeaders", 0, [state](Context*, const std::vector<Value>&) -> Value {
+                // Sorted by lowercase name, those of repeated ones joined
+                std::map<std::string, std::string> byName;
+                for (const auto& [n, v] : state->responseHeaders) {
+                    std::string name = n;
+                    for (char& c : name) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    const auto [at, first] = byName.try_emplace(std::move(name), v);
+                    if (!first) at->second += ", " + v;
+                }
                 std::string all;
-                for (const auto& [n, v] : state->responseHeaders) all += n + ": " + v + "\r\n";
+                for (const auto& [n, v] : byName) all += n + ": " + v + "\r\n";
                 return str(all);
             });
             method("addEventListener", 2, [xhr](Context*, const std::vector<Value>& args) -> Value {
@@ -897,11 +906,12 @@ bool ScriptContext::processNetworkResponses(TaskTurn& turn) {
             auto done = std::move(it->second);
             pageFetches_.erase(it);
             done(d.response);
-        } else if (d.xhr) {
-            settleXhr(d.id, d.response);
-        } else {
-            settleFetch(d.id, d.response);
+            if (discarded_) return true;
+            continue;
         }
+        reportRefusal(d.response);
+        if (d.xhr) settleXhr(d.id, d.response);
+        else settleFetch(d.id, d.response);
         if (discarded_) return true;
     }
     return true;
@@ -985,6 +995,11 @@ Object* ScriptContext::makeFetchResponse(const std::shared_ptr<const FetchRespon
         return Value::object(makeFetchResponse(response));
     });
     return res;
+}
+
+// For the console only: script gets `error`, which tells less
+void ScriptContext::reportRefusal(const FetchResponse& response) {
+    if (!response.refusal.empty()) emitConsole("error", "Request refused: " + response.refusal);
 }
 
 void ScriptContext::settleFetch(int id, const FetchResponse& response) {

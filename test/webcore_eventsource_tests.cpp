@@ -1215,6 +1215,55 @@ TEST(NetworkEventStream, AnotherOriginMustAllowThePage) {
     EXPECT_EQ(seen.rfind("GET /str%C3%A9" "am HTTP/1.1\r\n", 0), 0u) << seen;
 }
 
+// The browser says which cookies go with a stream, and takes those it sets
+TEST(NetworkEventStream, CookiesComeFromThePolicy) {
+    int port = 0;
+    const int listener = listenOnLoopback(port);
+    ASSERT_GE(listener, 0);
+    std::string seen;
+    std::thread server([listener, &seen] {
+        const int client = acceptClient(listener);
+        if (client < 0) return;
+        char buffer[2048];
+        while (seen.find("\r\n\r\n") == std::string::npos) {
+            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
+            if (n <= 0) break;
+            seen.append(buffer, static_cast<size_t>(n));
+        }
+        sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n"
+                        "Content-Length: 11\r\n\r\ndata: one\n\n");
+        closeSocket(client);
+    });
+
+    const std::string origin = "http://127.0.0.1:" + std::to_string(port);
+    std::mutex mutex;
+    std::vector<std::string> stored;
+    EventStreamPolicy policy;
+    policy.cookiesFor = [](const std::string& url, const std::string& credentials) {
+        return "sid=" + credentials + url.substr(url.rfind('/'));
+    };
+    policy.storeCookies = [&](const std::string&, const std::string&, const std::vector<std::string>& setCookies) {
+        std::lock_guard<std::mutex> lock(mutex);
+        stored = setCookies;
+    };
+    FetchRequest request;
+    request.url = origin + "/stream";
+    request.initiator = origin + "/";
+    request.credentials = "same-origin";
+    request.aborted = std::make_shared<std::atomic<bool>>(false);
+    auto reported = std::make_shared<Reported>();
+    networkEventStreamHandler(policy)(request, reported->callbacks(reported));
+    const bool done = reported->waitFor([&] { return reported->closed; });
+    request.aborted->store(true);
+    endAccept(listener, port);
+    server.join();
+    closeSocket(listener);
+    ASSERT_TRUE(done);
+    EXPECT_NE(seen.find("\r\nCookie: sid=same-origin/stream\r\n"), std::string::npos) << seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_EQ(stored, (std::vector<std::string>{"a=1", "b=2"}));
+}
+
 TEST(NetworkEventStream, ARefusedConnectionIsANetworkError) {
     // A port nobody listens on: it was free a moment ago
     int port = 0;

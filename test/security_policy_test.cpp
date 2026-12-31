@@ -199,6 +199,21 @@ TEST(SecurityCors, SimpleRequests) {
     EXPECT_FALSE(isSimpleCorsRequest("GET", {{"X-Token", "t"}}));
 }
 
+TEST(SecurityCors, UnsafeHeaderValuesAreNotSimple) {
+    EXPECT_TRUE(isSimpleCorsRequest("GET", {{"Accept", "text/html,*/*;q=0.8"}, {"Accept-Language", "en-GB, hi;q=0.5"}}));
+    EXPECT_TRUE(isSimpleCorsRequest("POST", {{"Content-Type", "multipart/form-data; boundary=----Zepra1+x'y"}}));
+    for (char c : std::string("\"():<>?@[\\]{}\x01\x7f\n")) {
+        const std::string byte(1, c);
+        EXPECT_FALSE(isSimpleCorsRequest("GET", {{"Accept", "a" + byte}})) << int(c);
+        EXPECT_FALSE(isSimpleCorsRequest("POST", {{"Content-Type", "text/plain;" + byte}})) << int(c);
+        EXPECT_FALSE(isSimpleCorsRequest("GET", {{"Accept-Language", "en" + byte}})) << int(c);
+    }
+    EXPECT_FALSE(isSimpleCorsRequest("GET", {{"Content-Language", "en/x"}}));
+    const std::string longValue(121, 'x');
+    EXPECT_FALSE(isSimpleCorsRequest("POST", {{"Content-Type", "text/plain;" + longValue}}));
+    EXPECT_FALSE(isSimpleCorsRequest("GET", {{"Accept", "text/plain;" + longValue}}));
+}
+
 TEST(SecurityCors, AllowOrigin) {
     const std::string origin = "https://app.test";
     EXPECT_TRUE(corsAllows({{"Access-Control-Allow-Origin", "*"}}, origin, false));
@@ -210,6 +225,10 @@ TEST(SecurityCors, AllowOrigin) {
                            origin, true));
     EXPECT_FALSE(corsAllows({{"Access-Control-Allow-Origin", "https://other.test"}}, origin, false));
     EXPECT_FALSE(corsAllows({}, origin, false));
+    // Two headers are one with both values
+    EXPECT_FALSE(corsAllows({{"Access-Control-Allow-Origin", origin}, {"Access-Control-Allow-Origin", "https://other.test"}},
+                            origin, false));
+    EXPECT_FALSE(corsAllows({{"Access-Control-Allow-Origin", "*"}, {"Access-Control-Allow-Origin", "*"}}, origin, false));
 }
 
 TEST(SecurityCors, Preflight) {

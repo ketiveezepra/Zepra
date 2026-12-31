@@ -205,14 +205,15 @@ public:
     void setCurrentScript(DOMElement* script) { currentScript_ = script; }
     /// The document's URL, which script.src resolves against
     void setDocumentUrlSource(std::function<std::string()> source) { documentUrlSource_ = std::move(source); }
-    /// The URL whose cookies document.cookie reads and sets (the document's
-    /// when there is none); it may throw a SecurityError
-    void setCookieUrlSource(std::function<std::string()> source) { cookieUrlSource_ = std::move(source); }
-    /// The URL SameSite cookies are judged by for a page with that cookie URL
-    /// (the same one when there is no source)
-    void setCookieInitiatorSource(std::function<std::string(const std::string& url)> source) {
-        cookieInitiatorSource_ = std::move(source);
+    /// document.cookie: what it reads, and takes what a script sets it to.
+    /// The browser answers; it knows whose page this is and never gives HttpOnly
+    /// cookies. Without them the document has no cookies.
+    void setCookieAccess(std::function<std::string()> read, std::function<void(const std::string& cookie)> write) {
+        readCookies_ = std::move(read);
+        writeCookie_ = std::move(write);
     }
+    /// Asked first: false when the document has no cookies; it may throw a SecurityError
+    void setCookieCheck(std::function<bool()> check) { cookieCheck_ = std::move(check); }
     /// document.referrer
     void setReferrer(const std::string& referrer) { referrer_ = referrer; }
 
@@ -281,7 +282,8 @@ public:
     /// Asked about an exception a listener or callback threw, before it is
     /// reported: true when the page handled it (the script context finds
     /// where it was thrown and calls fireErrorEvent)
-    using UncaughtHandler = std::function<bool(const std::string& message, const Zepra::Runtime::Value& thrown)>;
+    /// `muted`: VM::wasThrownMuted
+    using UncaughtHandler = std::function<bool(const std::string& message, const Zepra::Runtime::Value& thrown, bool muted)>;
     void setUncaughtHandler(UncaughtHandler handler) { uncaughtHandler_ = std::move(handler); }
     /// Re-matches every MediaQueryList made by window.matchMedia() and fires
     /// `change` at each whose result changed since it was last reported, in
@@ -442,8 +444,9 @@ private:
     DocumentStreamHooks streamHooks_;
     DOMElement* currentScript_ = nullptr;
     std::function<std::string()> documentUrlSource_;
-    std::function<std::string()> cookieUrlSource_;
-    std::function<std::string(const std::string&)> cookieInitiatorSource_;
+    std::function<std::string()> readCookies_;
+    std::function<void(const std::string&)> writeCookie_;
+    std::function<bool()> cookieCheck_;
     std::string referrer_;
     FrameHooks frameHooks_;
     /// The focused control's value when it got focus (or last committed);

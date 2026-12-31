@@ -265,6 +265,8 @@ enum class Opcode : uint8 {
     OP_SET_STATIC_HOME,       // [class, fn] -> [class, fn]: super in fn means the class's parent
     OP_THROW_REFERENCE,       // u16 message: throws a ReferenceError
     OP_DELETE_GLOBAL,         // u16 name: [] -> [bool]: delete of a name that no function around declares
+    OP_CAUGHT_MUTED,          // [] -> [bool]: right after OP_CATCH: who threw it has muted errors
+    OP_RETHROW,               // [exception, bool of OP_CAUGHT_MUTED] -> []: it goes on after a finally, as whose it was
 
     // End marker
     OP_END

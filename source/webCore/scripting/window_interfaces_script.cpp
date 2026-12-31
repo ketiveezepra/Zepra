@@ -17,6 +17,7 @@ const char* windowInterfacesScript() {
   'use strict';
   var def = __zepraDefineGlobal;
   var post = __zepraPostTask;
+  var report = __zepraReportThrown;   // the browser's own: the page may replace reportError
   var has = function (name) { return typeof window[name] !== 'undefined'; };
   var method = function (target, name, fn) {
     if (target && !(name in target)) Object.defineProperty(target, name, { value: fn, writable: true, configurable: true });
@@ -224,7 +225,7 @@ const char* windowInterfacesScript() {
           o.records = [];
           var list = Object.create(PerformanceObserverEntryList.prototype);
           Object.defineProperty(list, '__records', { value: records });
-          try { o.callback.call(o.observer, list, o.observer, { droppedEntriesCount: 0 }); } catch (e) { reportError(e); }
+          try { o.callback.call(o.observer, list, o.observer, { droppedEntriesCount: 0 }); } catch (e) { report(e); }
         });
       }, 0);
     };

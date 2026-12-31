@@ -126,9 +126,9 @@ const char* const kEventSourceScript = R"JS(
     } catch (e) {}
     return ev;
   };
-  var report = function (e) {
-    if (typeof reportError === 'function') reportError(e); else setTimeout(function () { throw e; }, 0);
-  };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
 
   var CONNECTING = 0, OPEN = 1, CLOSED = 2;
   var EventSource = function EventSource(url) {
@@ -452,7 +452,6 @@ void EventSourceHost::connect(int id) {
     request.mode = "cors";
     request.credentials = s->withCredentials ? "include" : "same-origin";
     request.initiator = page_.initiatorUrl();
-    request.cookieInitiator = page_.cookieInitiator();
     request.pageUrl = page_.originUrl();
     request.aborted = s->aborted;
 

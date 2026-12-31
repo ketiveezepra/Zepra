@@ -67,6 +67,11 @@ public:
     // by every chunk of one compile; "" when the host gave none
     const std::string& sourceName() const;
     void setSourceName(std::shared_ptr<const std::string> name) { sourceName_ = std::move(name); }
+    /// HTML's "muted errors": the code is another site's, and that site did
+    /// not agree to this page reading it. What its errors say is not for the
+    /// page's error handlers (VM::wasThrownMuted)
+    bool mutedErrors() const { return mutedErrors_; }
+    void setMutedErrors(bool on) { mutedErrors_ = on; }
     
     // Compiling is done: drop the constant de-duplication tables (they copy
     // every string constant) and spare vector capacity
@@ -120,6 +125,7 @@ private:
     mutable uint32_t debugId_ = 0;
     bool evalCode_ = false;
     bool strict_ = false;
+    bool mutedErrors_ = false;
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -197,6 +203,7 @@ struct LazyFunction {
     bool sloppyArguments = false;                // FrameLayout::sloppyArguments
     Kind kind = Kind::Expression;
     bool strict = false;                         // the code around it is strict
+    bool mutedErrors = false;                    // BytecodeChunk::mutedErrors
     bool isAsync = false;
     bool usesSuper = false;                      // a method's or an arrow's
     bool arrowNewTarget = false;                 // Frontend::SourceText::arrowNewTarget
@@ -446,7 +453,8 @@ public:
      *        where its first line sits in that source (an inline script's
      *        line in its document): lines are recorded as firstLine + n - 1
      */
-    void setSource(const std::string& name, uint32_t firstLine = 1);
+    /// `mutedErrors`: see BytecodeChunk::mutedErrors
+    void setSource(const std::string& name, uint32_t firstLine = 1, bool mutedErrors = false);
 
     /// The next compile() is of eval code, not of a script: its let, const
     /// and class names are its own, strict code keeps its vars and functions
@@ -786,10 +794,14 @@ private:
     bool chainContinuation_ = false;
     uint32_t lineOffset_ = 0;                        // firstLine - 1
     std::shared_ptr<const std::string> sourceName_;
+    bool mutedErrors_ = false;
 
     uint32_t currentColumn_ = 0;   // of the statement or expression being compiled (errors)
     uint32_t recordedLine() const { return currentLine_ ? currentLine_ + lineOffset_ : 0; }
-    void stampSource(BytecodeChunk& chunk) const { if (sourceName_) chunk.setSourceName(sourceName_); }
+    void stampSource(BytecodeChunk& chunk) const {
+        if (sourceName_) chunk.setSourceName(sourceName_);
+        chunk.setMutedErrors(mutedErrors_);
+    }
 };
 
 } // namespace Zepra::Bytecode

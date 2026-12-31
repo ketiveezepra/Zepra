@@ -35,6 +35,7 @@ struct ImageCacheEntry {
     int textureHeight = 0;
     std::string svgData;             // SVG images: the document (no texture)
     bool animated = false;           // a GIF with several frames
+    bool noLargerCopy = false;       // a larger copy was asked for and none came: not asked for again
     uint64_t loadEpoch = 0;          // the page load that fetched it (see LazyImageLoader::newPageLoad)
     size_t bytes = 0;                // GPU bytes (or the SVG text's size)
     // Kept by the cache

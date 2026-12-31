@@ -19,7 +19,6 @@
 
 #include "browser/user_agent.hpp"
 
-#include "cookie_manager.hpp"
 #include "hsts_store.hpp"
 
 #include "runtime/async/promise.hpp"
@@ -204,9 +203,9 @@ const char* const kWebSocketScript = R"JS(
     }
     return ev;
   };
-  var report = function (e) {
-    if (typeof reportError === 'function') reportError(e); else setTimeout(function () { throw e; }, 0);
-  };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
 
   var CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3;
   var WebSocket = function WebSocket(url) {
@@ -586,13 +585,7 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
     request.protocols = std::move(protocols);
     request.origin = PageUrl::parse(pageUrl).origin();
     request.userAgent = rules.userAgent.empty() ? std::string(Zepra::Networking::kUserAgent) : rules.userAgent;
-    if (rules.cookiesFor) {
-        request.cookies = rules.cookiesFor(socket.url, pageUrl);
-    } else {
-        Zepra::Networking::CookieContext context;
-        context.initiator = pageUrl;
-        request.cookies = Zepra::Networking::getCookieManager().getCookiesForUrl(httpTwin(socket.url), context);
-    }
+    if (rules.cookiesFor) request.cookies = rules.cookiesFor(socket.url, pageUrl);
     // Called on the connection's thread: it only notes which socket has news
     std::weak_ptr<ReadyList> ready = ready_;
     socket.connection = WebSocketConnection::start(std::move(request), [ready, id] {
@@ -728,18 +721,8 @@ void WebSocketRealm::handle(Pending& item, const TaskRunner& run) {
     switch (event.kind) {
         case WebSocketEvent::Kind::Open: {
             if (!event.setCookies.empty()) {
-                const std::string pageUrl = page_.initiatorUrl();
                 const WebSocketPolicy rules = policy();
-                if (rules.storeCookies) {
-                    rules.storeCookies(socket->url, pageUrl, event.setCookies);
-                } else {
-                    Zepra::Networking::CookieContext context;
-                    context.initiator = pageUrl;
-                    const std::string twin = httpTwin(socket->url);
-                    for (const std::string& value : event.setCookies) {
-                        Zepra::Networking::getCookieManager().setCookie(value, twin, context);
-                    }
-                }
+                if (rules.storeCookies) rules.storeCookies(socket->url, page_.initiatorUrl(), event.setCookies);
             }
             deliver(run, id, [&event] {
                 return std::vector<Value>{str("open"), str(event.protocol), str(event.extensions)};

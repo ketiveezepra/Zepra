@@ -177,6 +177,8 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_SET_STATIC_HOME: return "SET_STATIC_HOME";
         case Opcode::OP_THROW_REFERENCE: return "THROW_REFERENCE";
         case Opcode::OP_DELETE_GLOBAL: return "DELETE_GLOBAL";
+        case Opcode::OP_CAUGHT_MUTED: return "CAUGHT_MUTED";
+        case Opcode::OP_RETHROW: return "RETHROW";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -310,6 +312,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_INITIAL_YIELD:
         case Opcode::OP_WITH_HAS:
         case Opcode::OP_DELETE_GLOBAL:
+        case Opcode::OP_CAUGHT_MUTED:
             return 1;
         case Opcode::OP_POP:
         case Opcode::OP_DEFINE_GLOBAL:
@@ -366,6 +369,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_SET_ELEMENT:
         case Opcode::OP_CALL_SPREAD:
         case Opcode::OP_SUPER_APPLY:
+        case Opcode::OP_RETHROW:
             return -2;
         case Opcode::OP_SUPER_SET:
             return -3;

@@ -24,7 +24,6 @@
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
 #include "html/responsive_image.hpp"
-#include "networking/cookie_manager.hpp"
 
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
@@ -341,14 +340,6 @@ void constant(Object* obj, const std::string& name, double value) {
 
 std::string argString(const FunctionCallInfo& info, size_t index) {
     return info.argument(index).toString();
-}
-
-/// document.cookie for the page `initiator`: no HttpOnly cookies, in or out
-Zepra::Networking::CookieContext scriptCookies(const std::string& initiator) {
-    Zepra::Networking::CookieContext context;
-    context.initiator = initiator;
-    context.script = true;
-    return context;
 }
 
 /// WebIDL unsigned long: NaN and infinities are 0, the rest truncate and
@@ -3456,20 +3447,16 @@ void DOMBindings::installDocumentInterface() {
         }
         return Value::null();
     }));
-    // The page's cookies in the browser's jar, minus HttpOnly ones; what a page
-    // may set is the jar's decision (RFC 6265bis). Only http(s) pages have any.
+    // The browser holds the cookies and knows whose page this is (setCookieAccess)
     accessor(p, "cookie",
         on<DOMDocument>("cookie", [this](DOMDocument&, const Info&) {
-            const std::string url = cookieUrlSource_ ? cookieUrlSource_() : documentUrl();
-            if (url.empty()) return str("");
-            const std::string initiator = cookieInitiatorSource_ ? cookieInitiatorSource_(url) : url;
-            return str(Zepra::Networking::getCookieManager().getCookiesForUrl(url, scriptCookies(initiator)));
+            if (cookieCheck_ && !cookieCheck_()) return str("");
+            return str(readCookies_ ? readCookies_() : std::string());
         }),
         on<DOMDocument>("cookie", [this](DOMDocument&, const Info& info) {
-            const std::string url = cookieUrlSource_ ? cookieUrlSource_() : documentUrl();
-            if (url.empty()) return Value::undefined();
-            const std::string initiator = cookieInitiatorSource_ ? cookieInitiatorSource_(url) : url;
-            Zepra::Networking::getCookieManager().setCookie(argString(info, 0), url, scriptCookies(initiator));
+            if (cookieCheck_ && !cookieCheck_()) return Value::undefined();
+            const std::string cookie = argString(info, 0);
+            if (writeCookie_) writeCookie_(cookie);
             return Value::undefined();
         }));
     method(p, "getElementsByName", 1, on<DOMDocument>("getElementsByName", [this](DOMDocument& d, const Info& info) {
@@ -6682,14 +6669,14 @@ void DOMBindings::reportException(const std::exception& ex) {
     static const bool printStacks = std::getenv("ZEPRA_JS_STACKS") != nullptr;
     if (printStacks) {
         if (const auto* thrown = dynamic_cast<const ThrownException*>(&ex); thrown && thrown->value().isObject()) {
-            Value stack = thrown->value().asObject()->get("stack");
+            Value stack = Zepra::Runtime::dataPropertyOf(thrown->value(), "stack");
             if (stack.isString()) std::cerr << "[JS stack] " << stack.toString() << std::endl;
         }
     }
     const std::string message = std::string("Uncaught ") + ex.what();
     // The page's own error handling comes first (window.onerror, 'error' listeners)
     if (const auto* thrown = dynamic_cast<const ThrownException*>(&ex); thrown && uncaughtHandler_) {
-        if (uncaughtHandler_(message, thrown->value())) return;
+        if (uncaughtHandler_(message, thrown->value(), thrown->muted())) return;
     }
     if (reportError_) reportError_(message);
 }

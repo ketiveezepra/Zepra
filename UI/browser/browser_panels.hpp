@@ -118,6 +118,7 @@ static DL::RangeResponse fetchDownloadRange(const std::string& url, int64_t from
         config.verifySsl = true;
         config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
         config.useCookies = true;
+        config.cookieContext.initiator = jarInitiator(ZepraBrowser::Broker::Requester::User, {});   // who downloads
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);
         request.setHeader("Accept-Encoding", "identity");   // byte ranges of the file itself

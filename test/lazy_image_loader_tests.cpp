@@ -3,20 +3,25 @@
 /**
  * @file lazy_image_loader_tests.cpp
  * @brief LazyImageLoader: one fetch per URL, failures remembered for the page
- *        load, cancelled boxes left alone. Images come from file:// URLs.
+ *        load, cancelled boxes left alone, documents kept apart. The fetcher
+ *        here reads file:// URLs.
  */
 
 #include <gtest/gtest.h>
 
 #include "layout_engine.h"
 #include "lazy_image_loader.h"
+#include "network_recorder.hpp"   // setCacheDisabled()
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <list>
+#include <map>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -46,6 +51,32 @@ std::string writeBmp(const fs::path& path) {
     return "file://" + path.string();
 }
 
+// A black 24-bit BMP of any size
+std::string writeBigBmp(const fs::path& path, int width, int height) {
+    const uint32_t row = (uint32_t)(width * 3 + 3) / 4 * 4, size = 54 + row * (uint32_t)height;
+    std::string bmp(size, '\0');
+    auto put = [&](size_t at, uint32_t value) { std::memcpy(&bmp[at], &value, 4); };
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    put(2, size);
+    put(10, 54);
+    put(14, 40);
+    put(18, (uint32_t)width);
+    put(22, (uint32_t)height);
+    bmp[26] = 1;
+    bmp[28] = 24;
+    std::ofstream(path, std::ios::binary).write(bmp.data(), (std::streamsize)bmp.size());
+    return "file://" + path.string();
+}
+
+// A 1x1 GIF of two frames
+std::string writeGif(const fs::path& path) {
+    const std::string frame("\x21\xF9\x04\x00\x0A\x00\x00\x00\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0", 23);
+    const std::string gif = std::string("GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF", 19) + frame + frame + ";";
+    std::ofstream(path, std::ios::binary).write(gif.data(), (std::streamsize)gif.size());
+    return "file://" + path.string();
+}
+
 class LazyImageLoaderTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -53,8 +84,17 @@ protected:
                                             ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::create_directories(dir_);
         loader_.setTextureCreator([this](int, int, const uint8_t*) { return ++textures_; });
-        // The images are local files: without a check the loader refuses them
-        loader_.setLocalFileCheck([](const std::string&, int) { return true; });
+        loader_.setFetcher([this](const std::string& url, int, uint64_t document, bool, std::function<bool()> wanted,
+                                  std::function<void(ZepraBrowser::ImageFetch)> done) {
+            ZepraBrowser::ImageFetch fetch;
+            fetch.cancelled = !wanted();
+            std::ifstream file(url.substr(7), std::ios::binary);
+            if (document == refused_) fetch.error = "Not allowed";
+            else if (!file) fetch.error = "File not found";
+            else fetch.status = 200;
+            fetch.body.assign(std::istreambuf_iterator<char>(file), {});
+            done(std::move(fetch));
+        });
     }
     void TearDown() override {
         loader_.stop();
@@ -84,6 +124,7 @@ protected:
     fs::path dir_;
     LazyImageLoader loader_;
     std::atomic<uint32_t> textures_{0};
+    std::atomic<uint64_t> refused_{~0ull};   // the document that gets no image
 };
 
 TEST_F(LazyImageLoaderTest, SameUrlForManyBoxesIsFetchedOnce) {
@@ -120,12 +161,12 @@ TEST_F(LazyImageLoaderTest, FailedUrlIsNotFetchedAgainInTheSamePageLoad) {
     loader_.start(2);
     LayoutBox first;
     loader_.queueImage(&first, url, 0, 1);
-    ASSERT_TRUE(pollUntil([&] { return first.text == "[IMG: Not Found]"; }));
+    ASSERT_TRUE(pollUntil([&] { return first.text == "[IMG: Load Failed]"; }));
     EXPECT_EQ(loader_.fetchCount(), 1u);
 
     LayoutBox second;   // the next layout's box: the placeholder at once
     loader_.queueImage(&second, url, 0, 1);
-    EXPECT_EQ(second.text, "[IMG: Not Found]");
+    EXPECT_EQ(second.text, "[IMG: Load Failed]");
     settle();
     EXPECT_EQ(loader_.fetchCount(), 1u);
 
@@ -133,7 +174,7 @@ TEST_F(LazyImageLoaderTest, FailedUrlIsNotFetchedAgainInTheSamePageLoad) {
     loader_.newPageLoad();
     LayoutBox third;
     loader_.queueImage(&third, url, 0, 1);
-    ASSERT_TRUE(pollUntil([&] { return third.text == "[IMG: Not Found]"; }));
+    ASSERT_TRUE(pollUntil([&] { return third.text == "[IMG: Load Failed]"; }));
     EXPECT_EQ(loader_.fetchCount(), 2u);
 }
 
@@ -196,6 +237,134 @@ TEST_F(LazyImageLoaderTest, ImagesGoWithTheLastPageThatUsesThem) {
     LayoutBox again;         // asked for later: fetched again
     loader_.queueImage(&again, shared, 0, 3);
     EXPECT_TRUE(pollUntil([&] { return again.textureId != 0; }));
+}
+
+TEST_F(LazyImageLoaderTest, WithoutAFetcherNothingIsRead) {
+    const std::string url = writeBmp(dir_ / "e.bmp");
+    loader_.setFetcher(nullptr);
+    loader_.start(1);
+    LayoutBox box;
+    loader_.queueImage(&box, url, 0, 1);
+    EXPECT_TRUE(pollUntil([&] { return box.text == "[IMG: Load Failed]"; }));
+    EXPECT_EQ(box.textureId, 0u);
+}
+
+// What one document was given or refused says nothing about another
+TEST_F(LazyImageLoaderTest, DocumentsDoNotAnswerForEachOther) {
+    const std::string url = writeBmp(dir_ / "f.bmp");
+    const ZepraBrowser::ImageRequester mine{1, "https://a.test"}, mineToo{2, "https://a.test"}, other{3, "https://b.test"};
+    refused_ = other.document;
+    loader_.start(2);
+    LayoutBox a, b, c;
+    loader_.queueImage(&b, url, 0, 1, other);
+    loader_.queueImage(&a, url, 0, 1, mine);   // (at the same time)
+    ASSERT_TRUE(pollUntil([&] { return a.textureId && b.text == "[IMG: Load Failed]"; }));
+    EXPECT_EQ(b.textureId, 0u);
+    EXPECT_EQ(loader_.fetchCount(), 2u);
+    // Decoded for one page of a site: there for its other pages, not for another site's
+    loader_.queueImage(&c, url, 0, 1, mineToo);
+    EXPECT_EQ(c.textureId, a.textureId);
+    int width = 0, height = 0;
+    EXPECT_TRUE(loader_.naturalSize(url, mineToo, width, height));
+    EXPECT_EQ(width, 2);
+    EXPECT_FALSE(loader_.naturalSize(url, other, width, height));
+    EXPECT_FALSE(loader_.naturalSize(url, {}, width, height));
+}
+
+
+// The textures there are, by id: their sizes
+class SharedPictureTest : public LazyImageLoaderTest {
+protected:
+    void SetUp() override {
+        LazyImageLoaderTest::SetUp();
+        loader_.setTextureCreator([this](int w, int, const uint8_t*) {
+            widths_[++textures_] = w;
+            return textures_.load();
+        });
+        loader_.setTextureUpdater([this](uint32_t texture, int w, int, const uint8_t*) { widths_[texture] = w; });
+        loader_.setTextureDestroyer([this](uint32_t texture) { widths_.erase(texture); });
+    }
+    void TearDown() override {
+        Zepra::WebCore::setCacheDisabled(false);
+        LazyImageLoaderTest::TearDown();
+    }
+    /// Two documents of one origin ask for it before either has it
+    void loadInBoth(const std::string& url, float firstBox, float secondBox) {
+        loader_.queueImage(&first_, url, 0, 1, {11, "https://a.test"}, firstBox, firstBox);
+        loader_.queueImage(&second_, url, 0, 2, {12, "https://a.test"}, secondBox, secondBox);
+        loader_.start(1);
+        ASSERT_TRUE(pollUntil([&] { return first_.textureId && second_.textureId && !loader_.hasPending(); }));
+        settle();
+        EXPECT_EQ(loader_.fetchCount(), 2u);
+    }
+    std::map<uint32_t, int> widths_;
+    LayoutBox first_, second_;
+};
+
+TEST_F(SharedPictureTest, ASecondArrivalLeavesAnAnimationAlone) {
+    loadInBoth(writeGif(dir_ / "spinner.gif"), 0, 0);
+    EXPECT_EQ(first_.textureId, second_.textureId);
+    EXPECT_EQ(widths_.count(first_.textureId), 1u);   // not destroyed under the first page
+    EXPECT_EQ(widths_.size(), 2u);                    // one set of frames
+    EXPECT_NE(loader_.textureBytes(), 0u);
+}
+
+TEST_F(SharedPictureTest, ASecondArrivalForASmallBoxDoesNotShrinkIt) {
+    loadInBoth(writeBigBmp(dir_ / "photo.bmp", 600, 600), 600, 20);
+    EXPECT_EQ(first_.textureId, second_.textureId);
+    EXPECT_EQ(widths_, (std::map<uint32_t, int>{{first_.textureId, 600}}));
+}
+
+TEST_F(SharedPictureTest, ASecondArrivalForALargeBoxSharpensIt) {
+    loadInBoth(writeBigBmp(dir_ / "photo.bmp", 600, 600), 20, 600);
+    EXPECT_EQ(first_.textureId, second_.textureId);
+    EXPECT_EQ(widths_, (std::map<uint32_t, int>{{first_.textureId, 600}}));
+}
+
+TEST_F(SharedPictureTest, ALargerCopyThatDoesNotComeIsAskedForOnce) {
+    const std::string url = writeBigBmp(dir_ / "photo.bmp", 600, 600);
+    loader_.start(1);
+    loader_.queueImage(&first_, url, 0, 1, {11, "https://a.test"}, 20, 20);
+    ASSERT_TRUE(pollUntil([&] { return first_.textureId != 0; }));
+    EXPECT_EQ(widths_[first_.textureId], 40);
+    writeBigBmp(dir_ / "photo.bmp", 10, 10);   // the server has another picture now
+    for (int layout = 0; layout < 4; layout++) {
+        loader_.queueImage(&second_, url, 0, 2, {12, "https://a.test"}, 600, 600);
+        settle();
+        EXPECT_EQ(second_.textureId, first_.textureId);
+    }
+    EXPECT_EQ(loader_.fetchCount(), 2u);
+    EXPECT_EQ(widths_[first_.textureId], 40);
+}
+
+TEST_F(SharedPictureTest, ARefreshKeepsTheSizeAndNoTextureGoesWhileItIsShown) {
+    const std::string url = writeBigBmp(dir_ / "photo.bmp", 600, 600);
+    loader_.start(1);
+    loader_.queueImage(&first_, url, 0, 1, {11, "https://a.test"}, 600, 600);
+    ASSERT_TRUE(pollUntil([&] { return first_.textureId != 0; }));
+    Zepra::WebCore::setCacheDisabled(true);
+    loader_.newPageLoad();
+    loader_.queueImage(&second_, url, 0, 2, {12, "https://a.test"}, 20, 20);
+    settle();
+    EXPECT_EQ(loader_.fetchCount(), 2u);
+    EXPECT_EQ(widths_, (std::map<uint32_t, int>{{first_.textureId, 600}}));
+
+    // It is an animation now: the texture the first page shows stays until it does not
+    const uint32_t before = first_.textureId;
+    writeGif(dir_ / "photo.bmp");
+    loader_.newPageLoad();
+    loader_.queueImage(&second_, url, 0, 2, {13, "https://a.test"}, 20, 20);
+    settle();
+    EXPECT_NE(second_.textureId, before);
+    EXPECT_EQ(widths_.count(before), 1u);
+    EXPECT_EQ(widths_.size(), 3u);
+    loader_.releaseTab(1);
+    loader_.trimTextures([&](uint32_t texture) { return texture == second_.textureId; }, true);
+    EXPECT_EQ(widths_.count(before), 1u);   // (the second tab's page showed it too)
+    loader_.releaseTab(2);
+    loader_.dropUnused();
+    EXPECT_TRUE(widths_.empty());
+    EXPECT_EQ(loader_.textureBytes(), 0u);
 }
 
 } // namespace

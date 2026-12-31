@@ -360,7 +360,8 @@ bool hasSpread(const std::vector<Frontend::ExprPtr>& items) {
 BytecodeGenerator::BytecodeGenerator() {
 }
 
-void BytecodeGenerator::setSource(const std::string& name, uint32_t firstLine) {
+void BytecodeGenerator::setSource(const std::string& name, uint32_t firstLine, bool mutedErrors) {
+    mutedErrors_ = mutedErrors;
     sourceName_ = name.empty() ? nullptr : std::make_shared<const std::string>(name);
     lineOffset_ = firstLine > 0 ? firstLine - 1 : 0;
 }
@@ -1866,6 +1867,8 @@ void BytecodeGenerator::compileForAwaitStatement(const Frontend::ForOfStmt* stmt
     emit(Opcode::OP_CATCH);
     beginScope();
     int errorSlot = addTemporary("error");
+    emit(Opcode::OP_CAUGHT_MUTED);
+    int mutedSlot = addTemporary("muted");
     size_t closeHandler = emitJump(Opcode::OP_TRY_BEGIN);
     current_->tryDepth++;
     emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
@@ -1878,7 +1881,8 @@ void BytecodeGenerator::compileForAwaitStatement(const Frontend::ForOfStmt* stmt
     emit(Opcode::OP_POP);
     patchJump(rethrow);
     emitLocal(Opcode::OP_GET_LOCAL, errorSlot);
-    emit(Opcode::OP_THROW);
+    emitLocal(Opcode::OP_GET_LOCAL, mutedSlot);
+    emit(Opcode::OP_RETHROW);
     dropScope();
 
     patchJump(end);
@@ -2064,9 +2068,12 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
             current_->finallies.pop_back();
             beginScope();
             int exceptionSlot = addTemporary("exception");
+            emit(Opcode::OP_CAUGHT_MUTED);
+            int mutedSlot = addTemporary("muted");
             compileFinalizerOutside(finalizer, visibleLocals);   // not the catch parameter
             emitLocal(Opcode::OP_GET_LOCAL, exceptionSlot);
-            emit(Opcode::OP_THROW);
+            emitLocal(Opcode::OP_GET_LOCAL, mutedSlot);
+            emit(Opcode::OP_RETHROW);
             // unreachable: drop the scope without pops
             while (!current_->locals.empty() && current_->locals.back().depth >= current_->scopeDepth) {
                 current_->popLocal();
@@ -2081,9 +2088,12 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
         // try/finally: run the finally block, then rethrow
         if (finalizer) current_->finallies.pop_back();
         int exceptionSlot = addTemporary("exception");
+        emit(Opcode::OP_CAUGHT_MUTED);
+        int mutedSlot = addTemporary("muted");
         if (finalizer) compileFinalizer(finalizer);
         emitLocal(Opcode::OP_GET_LOCAL, exceptionSlot);
-        emit(Opcode::OP_THROW);
+        emitLocal(Opcode::OP_GET_LOCAL, mutedSlot);
+        emit(Opcode::OP_RETHROW);
         if (finalizer) current_->finallies.push_back({finalizer, current_->tryDepth, visibleLocals});
     }
     endScope();
@@ -2476,6 +2486,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         lazy->script = source.text->script;
         lazy->at = source.text->reparseAt;
         lazy->sourceName = sourceName_;
+        lazy->mutedErrors = mutedErrors_;
         lazy->upvalues = std::move(fnState.upvalueNames);
         lazy->checkedUpvalues = std::move(fnState.checkedUpvalues);
         lazy->checkedUpvalues.shrink_to_fit();
@@ -5411,6 +5422,7 @@ Runtime::Function* BytecodeGenerator::compileLazyFrom(const LazyFunction& lazy, 
     }
     BytecodeGenerator generator;
     generator.sourceName_ = lazy.sourceName;
+    generator.mutedErrors_ = lazy.mutedErrors;
     generator.lineOffset_ = lazy.lineOffset;
     generator.currentLine_ = lazy.entryLine;
     generator.currentColumn_ = lazy.entryColumn;

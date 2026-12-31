@@ -18,6 +18,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -330,6 +331,33 @@ TEST(Workers, ImportScriptsRunsScriptsInOrderAndReportsFailures) {
         0)JS");
     ASSERT_TRUE(page.pumpUntil("got.length === 2"));
     EXPECT_EQ(page.eval("got.sort().join('|')"), "ab,8,function,NetworkError|blob 10");
+}
+
+// What a worker imports is asked for as a module's imports are, what
+// importScripts() loads as a classic script is
+TEST(Workers, ImportsHaveAFetcherOfTheirOwn) {
+    Page page;
+    page.files["/app/classic.js"] = "importScripts('lib.js'); postMessage('classic');";
+    page.files["/app/lib.js"] = "";
+    page.files["/app/module.js"] = "import { v } from './dependency.js'; postMessage(v);";
+    std::mutex mutex;
+    std::vector<std::string> imported;
+    page.script->setModuleFetchers([&](const std::string& url, ScriptFetchDone done) {
+        { std::lock_guard<std::mutex> lock(mutex); imported.push_back(url); }
+        ScriptFetchResult result;
+        result.ok = true;
+        result.body = "export const v = 'module';";
+        done(std::move(result));
+    }, nullptr);
+    page.eval(R"JS(
+        var got = [], workers = [new Worker('classic.js'), new Worker('module.js', { type: 'module' })];
+        workers.forEach(function (w) { w.onmessage = function (e) { got.push(e.data); }; });
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length === 2"));
+    EXPECT_EQ(page.eval("got.sort().join()"), "classic,module");
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_EQ(imported, std::vector<std::string>{"https://example.test/app/dependency.js"});
+    EXPECT_EQ(std::count(page.fetched.begin(), page.fetched.end(), "https://example.test/app/lib.js"), 1);
 }
 
 TEST(Workers, ModuleWorkersImport) {

@@ -405,9 +405,9 @@ const char* messagePortScript() {
   var hidden = function (target, name, value) {
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
-  var report = function (e) {
-    if (typeof reportError === 'function') reportError(e); else setTimeout(function () { throw e; }, 0);
-  };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
   // The transfer list of postMessage(message, transfer) or (message, { transfer })
   var sequence = function (given, what) {
     if (typeof given === 'object' && typeof given[Symbol.iterator] !== 'function') {

@@ -51,7 +51,9 @@ R"JS((function (global) {
   // ---- small helpers ----
   var domError = function (name, message) { return new DOMError(message, name); };
   var failed = function (iface, member, why) { return "Failed to execute '" + member + "' on '" + iface + "': " + why; };
-  var report = function (e) { setTimeout(function () { throw e; }, 0); };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
   var getter = function (proto, name, get, set) {
     var desc = { get: get, enumerable: true, configurable: true };
     if (set) desc.set = set;

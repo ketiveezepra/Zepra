@@ -111,7 +111,8 @@ HeaderList withoutForbiddenHeaders(const HeaderList& headers);
 
 /// A "simple" request needs no CORS preflight: GET, HEAD or POST with only
 /// CORS-safelisted headers (Accept, Accept-Language, Content-Language, and a
-/// Content-Type of form, multipart or text/plain)
+/// Content-Type of form, multipart or text/plain), each of at most 128 bytes
+/// and without the characters that Fetch calls CORS-unsafe
 bool isSimpleCorsRequest(const std::string& method, const HeaderList& headers);
 
 /// Whether a cross-origin response may be shown to a page of `pageOrigin`

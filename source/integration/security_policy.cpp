@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace ZepraBrowser::Security {
@@ -55,11 +56,17 @@ std::string trimSpaces(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+// The value of `name`, those of repeated ones joined (Fetch, "get" a header):
+// two Access-Control-Allow-Origin headers name no origin
 std::string headerValue(const HeaderList& headers, const char* name) {
+    std::string out;
+    bool found = false;
     for (const auto& [n, v] : headers) {
-        if (equalsIgnoreCase(n, name)) return v;
+        if (!equalsIgnoreCase(n, name)) continue;
+        out += (found ? ", " : "") + v;
+        found = true;
     }
-    return "";
+    return out;
 }
 
 bool hasHeader(const HeaderList& headers, const char* name) {
@@ -469,24 +476,34 @@ HeaderList withoutForbiddenHeaders(const HeaderList& headers) {
     return out;
 }
 
+// Fetch, "CORS-safelisted request-header": what may go to another origin unasked
+static bool isSafelistedHeader(const std::string& nameIn, const std::string& value) {
+    if (value.size() > 128) return false;
+    const std::string name = lower(nameIn);
+    if (name == "accept-language" || name == "content-language") {
+        return std::all_of(value.begin(), value.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   std::string_view(" *,-.;=").find(c) != std::string_view::npos;
+        });
+    }
+    if (name != "accept" && name != "content-type") return false;
+    // "CORS-unsafe request-header bytes"
+    if (std::any_of(value.begin(), value.end(), [](char c) {
+            const auto byte = static_cast<unsigned char>(c);
+            return (byte < 0x20 && c != '\t') || byte == 0x7F ||
+                   std::string_view("\"():<>?@[\\]{}").find(c) != std::string_view::npos;
+        }))
+        return false;
+    if (name == "accept") return true;
+    const std::string type = lower(trimSpaces(value.substr(0, value.find(';'))));
+    return type == "application/x-www-form-urlencoded" || type == "multipart/form-data" || type == "text/plain";
+}
+
 bool isSimpleCorsRequest(const std::string& methodIn, const HeaderList& headers) {
     std::string method = lower(methodIn);
     if (method != "get" && method != "head" && method != "post") return false;
-    for (const auto& [name, value] : headers) {
-        std::string n = lower(name);
-        if (n == "accept" || n == "accept-language" || n == "content-language") {
-            if (value.size() > 128) return false;
-            continue;
-        }
-        if (n == "content-type") {
-            std::string type = lower(trimSpaces(value.substr(0, value.find(';'))));
-            if (type != "application/x-www-form-urlencoded" && type != "multipart/form-data" && type != "text/plain")
-                return false;
-            continue;
-        }
-        return false;
-    }
-    return true;
+    return std::all_of(headers.begin(), headers.end(),
+                       [](const auto& header) { return isSafelistedHeader(header.first, header.second); });
 }
 
 bool corsAllows(const HeaderList& responseHeaders, const std::string& pageOrigin, bool withCredentials) {

@@ -720,9 +720,9 @@ const char* const kPageWorkerScript = R"JS(
     } catch (e) {}
     return ev;
   };
-  var report = function (e) {
-    if (typeof reportError === 'function') reportError(e); else setTimeout(function () { throw e; }, 0);
-  };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
 
   var Worker = function Worker(scriptURL, options) {
     if (!(this instanceof Worker)) throw new TypeError("Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
@@ -797,7 +797,9 @@ const char* const kWorkerScopeScript = R"JS(
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
   var methods = function (C, map) { for (var k in map) hidden(C.prototype, k, map[k]); };
-  var report = function (e) { setTimeout(function () { throw e; }, 0); };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
 
   // ---- events ----
   var Event = function Event(type, init) {
@@ -927,9 +929,10 @@ const char* const kWorkerScopeScript = R"JS(
     },
     has: function (k) { return this.get(k) !== null; },
     delete: function (k) { k = String(k).toLowerCase(); hidden(this, '__list', this.__list.filter(function (e) { return e[0] !== k; })); },
+    // Each name once, with its values joined
     forEach: function (fn, thisArg) {
       var sorted = this.__list.slice().sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; });
-      for (var i = 0; i < sorted.length; i++) fn.call(thisArg, this.get(sorted[i][0]), sorted[i][0], this);
+      for (var i = 0; i < sorted.length; i++) if (!i || sorted[i][0] !== sorted[i - 1][0]) fn.call(thisArg, this.get(sorted[i][0]), sorted[i][0], this);
     },
     entries: function () { var out = []; this.forEach(function (v, k) { if (!out.length || out[out.length - 1][0] !== k) out.push([k, v]); }); return out[Symbol.iterator](); },
     keys: function () { var out = []; this.forEach(function (v, k) { if (out[out.length - 1] !== k) out.push(k); }); return out[Symbol.iterator](); },
@@ -1118,7 +1121,12 @@ const char* const kWorkerScopeScript = R"JS(
       return found.length ? found.join(', ') : null;
     },
     getAllResponseHeaders: function () {
-      return this.__resHeaders.map(function (e) { return String(e[0]).toLowerCase() + ': ' + e[1] + '\r\n'; }).join('');
+      var byName = new Map();
+      this.__resHeaders.forEach(function (e) {
+        var n = String(e[0]).toLowerCase();
+        byName.set(n, byName.has(n) ? byName.get(n) + ', ' + e[1] : String(e[1]));
+      });
+      return Array.from(byName.keys()).sort().map(function (n) { return n + ': ' + byName.get(n) + '\r\n'; }).join('');
     },
     overrideMimeType: function () {}
   });
@@ -1282,9 +1290,11 @@ private:
     void installMessaging(WorkerInstance& w);
     Object* workerInfo(WorkerInstance& w);
     void evaluateInternal(WorkerInstance& w, const std::string& code, const char* name);
-    ExecutionResult compileAndRun(WorkerInstance& w, const std::string& code, const std::string& name, std::string& syntaxError);
+    ExecutionResult compileAndRun(WorkerInstance& w, const std::string& code, const std::string& name, std::string& syntaxError,
+                                  bool mutedErrors = false);
     void runTask(WorkerInstance& w, const std::function<void()>& task);
-    void reportError(WorkerInstance& w, const Value& thrown, const std::string& text);
+    /// `muted`: thrown by another site's script (VM::wasThrownMuted), so only the console says what it was
+    void reportError(WorkerInstance& w, const Value& thrown, const std::string& text, bool muted = false);
     void finishTask(WorkerInstance& w);
     void runTimers(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
     void runPostedTasks(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
@@ -1292,7 +1302,7 @@ private:
     void deliverInbox(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
     Value makeResponseObject(WorkerInstance& w, FetchResponse response);
     FetchResponse immediateResponse(WorkerInstance& w, const std::string& url, bool& handled);
-    ScriptFetchResult fetchSync(WorkerInstance& w, const std::string& url);
+    ScriptFetchResult fetchSync(WorkerInstance& w, const std::string& url, const std::function<ScriptFetcher()>& from);
     void console(WorkerInstance& w, const std::string& level, const std::vector<Value>& args, size_t skip = 0);
     Value importScripts(WorkerInstance& w, const std::vector<Value>& args);
     Value loadModule(WorkerInstance& w, const std::string& url, const std::string& source);
@@ -1398,7 +1408,7 @@ Value WorkerHost::create(const std::vector<Value>& args) {
         std::string mediaType;
         if (decodeDataUrl(url, w->source, mediaType)) w->haveSource = true;
         else { w->loadFailed = true; w->loadError = "malformed data: URL"; }
-    } else if (ScriptFetcher fetcher = hooks_.scriptFetcher ? hooks_.scriptFetcher() : ScriptFetcher()) {
+    } else if (ScriptFetcher fetcher = hooks_.workerScriptFetcher ? hooks_.workerScriptFetcher() : ScriptFetcher()) {
         auto slot = std::make_shared<ScriptFetchSlot>();
         w->scriptFetch = slot;
         fetcher(url, [slot](ScriptFetchResult result) {
@@ -1565,7 +1575,7 @@ void WorkerHost::start(WorkerInstance& w, const std::string& source) {
             if (!syntaxError.empty()) {
                 reportError(w, Value::undefined(), "Uncaught SyntaxError: " + syntaxError);
             } else if (result.status == ExecutionResult::Status::Exception) {
-                reportError(w, result.value, "");
+                reportError(w, result.value, "", result.muted);
             } else if (result.status == ExecutionResult::Status::Error) {
                 reportError(w, Value::undefined(), "Uncaught " + result.error);
             }
@@ -1724,6 +1734,19 @@ void WorkerHost::installNatives(WorkerInstance& w) {
 
     global("__zepraDefineGlobal", 2, [vm](Context*, const std::vector<Value>& args) -> Value {
         if (args.size() >= 2) vm->setGlobal(args[0].toString(), args[1]);
+        return Value::undefined();
+    });
+
+    // As if the value had been thrown and nobody caught it. The browser's own
+    // scripts have a name for it that no page script replaces
+    global("reportError", 1, [this, worker, vm](Context*, const std::vector<Value>& args) -> Value {
+        if (args.empty()) throw JSError("TypeError", "Failed to execute 'reportError' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
+        reportError(*worker, args[0], "", vm->wasThrownMuted(args[0]) || vm->runsMutedScript());
+        return Value::undefined();
+    });
+    global("__zepraReportThrown", 1, [this, worker, vm](Context*, const std::vector<Value>& args) -> Value {
+        const Value thrown = args.empty() ? Value::undefined() : args[0];
+        reportError(*worker, thrown, "", vm->wasThrownMuted(thrown));
         return Value::undefined();
     });
 
@@ -1983,7 +2006,7 @@ void WorkerHost::evaluateInternal(WorkerInstance& w, const std::string& code, co
 }
 
 ExecutionResult WorkerHost::compileAndRun(WorkerInstance& w, const std::string& code, const std::string& name,
-                                          std::string& syntaxError) {
+                                          std::string& syntaxError, bool mutedErrors) {
     ExecutionResult result;
     auto sourceCode = Frontend::SourceCode::fromString(code, name);
     Frontend::Parser parser(sourceCode.get());
@@ -1993,7 +2016,7 @@ ExecutionResult WorkerHost::compileAndRun(WorkerInstance& w, const std::string& 
         return result;
     }
     Bytecode::BytecodeGenerator generator;
-    generator.setSource(name, 1);
+    generator.setSource(name, 1, mutedErrors);
     auto chunk = generator.compile(ast.get());
     if (generator.hasErrors() || !chunk) {
         syntaxError = generator.errors().empty() ? std::string("Bytecode generation failed") : generator.errors().front();
@@ -2013,7 +2036,7 @@ void WorkerHost::runTask(WorkerInstance& w, const std::function<void()>& task) {
         try {
             task();
         } catch (const ThrownException& e) {
-            reportError(w, e.value(), "");
+            reportError(w, e.value(), "", e.muted());
         } catch (const JSError& e) {
             reportError(w, Value::undefined(), "Uncaught " + e.type() + ": " + e.what());
         } catch (const std::exception& e) {
@@ -2039,20 +2062,36 @@ void WorkerHost::finishTask(WorkerInstance& w) {
     if (w.messaging) w.messaging->leave();
 }
 
-void WorkerHost::reportError(WorkerInstance& w, const Value& thrown, const std::string& text) {
+void WorkerHost::reportError(WorkerInstance& w, const Value& thrown, const std::string& text, bool muted) {
     std::string message = text;
     std::string filename = w.url;
     int line = 0, column = 0;
     if (message.empty()) {
         if (thrown.isObject() && !thrown.isBigInt()) {
-            Object* error = thrown.asObject();
-            Value name = error->get("name"), msg = error->get("message"), stack = error->get("stack");
+            const Value name = Zepra::Runtime::dataPropertyOf(thrown, "name"), msg = Zepra::Runtime::dataPropertyOf(thrown, "message"),
+                        stack = Zepra::Runtime::dataPropertyOf(thrown, "stack");
             message = "Uncaught " + (name.isUndefined() ? std::string("Error") : name.toString()) +
                       (msg.isUndefined() || msg.toString().empty() ? std::string() : ": " + msg.toString());
             if (stack.isString()) stackTop(stack.toString(), filename, line, column);
         } else {
             message = "Uncaught " + thrown.toString();
         }
+    }
+    Value error = thrown.isUndefined() ? Value::null() : thrown;
+    if (muted) {
+        // As the page's own handlers get it (ScriptContext::pageHandlesError)
+        if (hooks_.console) {
+            ConsoleMessage m;
+            m.level = "error";
+            m.text = message;
+            m.sourceUrl = filename;
+            m.sourceLine = static_cast<uint32_t>(line);
+            hooks_.console(std::move(m));
+        }
+        message = "Script error.";
+        filename.clear();
+        line = column = 0;
+        error = Value::null();
     }
     // The worker's own onerror and error listeners first (HTML "report an exception")
     bool handled = false;
@@ -2061,8 +2100,7 @@ void WorkerHost::reportError(WorkerInstance& w, const Value& thrown, const std::
         Value ignored;
         catchAsValue(w.vm.get(), [&] {
             handled = callValue(w.vm.get(), onerror, Value::undefined(),
-                                {str(message), str(filename), Value::number(line), Value::number(column),
-                                 thrown.isUndefined() ? Value::null() : thrown}).isTruthy();
+                                {str(message), str(filename), Value::number(line), Value::number(column), error}).isTruthy();
         }, ignored);
     }
     if (handled || w.terminated) return;
@@ -2113,7 +2151,7 @@ void WorkerHost::runTimers(WorkerInstance& w, std::chrono::steady_clock::time_po
                 std::string syntaxError;
                 ExecutionResult result = compileAndRun(w, callback.toString(), w.url, syntaxError);
                 if (!syntaxError.empty()) throw JSError("SyntaxError", syntaxError);
-                if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value);
+                if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value, result.muted);
             }
         });
         if (std::chrono::steady_clock::now() > deadline) break;   // the rest stays due
@@ -2229,7 +2267,8 @@ FetchResponse WorkerHost::immediateResponse(WorkerInstance& w, const std::string
     return response;
 }
 
-ScriptFetchResult WorkerHost::fetchSync(WorkerInstance& w, const std::string& url) {
+ScriptFetchResult WorkerHost::fetchSync(WorkerInstance& w, const std::string& url,
+                                        const std::function<ScriptFetcher()>& from) {
     ScriptFetchResult result;
     std::string type;
     if (startsWith(url, "blob:")) {
@@ -2242,7 +2281,7 @@ ScriptFetchResult WorkerHost::fetchSync(WorkerInstance& w, const std::string& ur
         if (!result.ok) result.error = "malformed data: URL";
         return result;
     }
-    ScriptFetcher fetcher = hooks_.scriptFetcher ? hooks_.scriptFetcher() : ScriptFetcher();
+    ScriptFetcher fetcher = from ? from() : ScriptFetcher();
     if (!fetcher) {
         result.error = "no script fetcher";
         return result;
@@ -2296,15 +2335,23 @@ Value WorkerHost::importScripts(WorkerInstance& w, const std::vector<Value>& arg
         urls.push_back(url);
     }
     for (const std::string& url : urls) {
-        ScriptFetchResult fetched = fetchSync(w, url);
+        ScriptFetchResult fetched = fetchSync(w, url, hooks_.scriptFetcher);
         if (!fetched.ok) {
             throwDomException(vm, "NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" +
                                                       url + "' failed to load.");
         }
         std::string syntaxError;
-        ExecutionResult result = compileAndRun(w, fetched.body, url, syntaxError);
+        ExecutionResult result = compileAndRun(w, fetched.body, url, syntaxError, fetched.mutedErrors);
+        if (fetched.mutedErrors && (!syntaxError.empty() || result.status != ExecutionResult::Status::Success)) {
+            // What went wrong in another site's script is not the worker's to
+            // read (HTML "run a classic script", rethrow errors): the console has it
+            if (vm->isTerminationRequested()) throw std::runtime_error(result.error);
+            console(w, "error", {str(syntaxError.empty() ? result.error : "Uncaught SyntaxError: " + syntaxError)}, 0);
+            throwDomException(vm, "NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" +
+                                                      url + "' failed.");
+        }
         if (!syntaxError.empty()) throw JSError("SyntaxError", syntaxError + " (in " + url + ")");
-        if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value);
+        if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value, result.muted);
         if (result.status == ExecutionResult::Status::Error) throw JSError("Error", result.error);
     }
     return Value::undefined();
@@ -2325,7 +2372,7 @@ Value WorkerHost::importModule(WorkerInstance& w, const std::string& specifier, 
         if (error != w.moduleErrors.end()) throw ThrownException(error->second);
         return Value::object(loaded->second);
     }
-    ScriptFetchResult fetched = fetchSync(w, url);
+    ScriptFetchResult fetched = fetchSync(w, url, hooks_.moduleFetcher);
     if (!fetched.ok) throw JSError("TypeError", "Failed to fetch dynamically imported module: " + url);
     return loadModule(w, url, fetched.body);
 }

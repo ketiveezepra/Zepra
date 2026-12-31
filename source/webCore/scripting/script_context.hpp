@@ -168,10 +168,6 @@ struct FetchRequest {
     /// The page's URL also when its origin is opaque: what the page may load
     /// (mixed content, blocked schemes) goes by it. Empty: `initiator`.
     std::string pageUrl;
-    /// EventSource: whose request it is for SameSite cookies, where the pages
-    /// around a frame make that another one (FrameHost::cookieInitiatorOf).
-    /// Empty: `initiator`.
-    std::string cookieInitiator;
 };
 
 /**
@@ -187,6 +183,9 @@ struct FetchResponse {
     std::string error;
     /// The page may show it and learn its size, not read its content
     bool opaque = false;
+    /// Why the browser refused it, for the console: it may name what the
+    /// page is not to learn from `error`, such as where a redirect went
+    std::string refusal;
 };
 
 using FetchDone = std::function<void(FetchResponse response)>;
@@ -204,6 +203,9 @@ struct ScriptFetchResult {
     bool ok = false;          ///< a successful response (2xx, or a file that could be read)
     std::string body;
     std::string error;        ///< why not, when !ok
+    /// Another origin's, read without its permission (CORS): the page learns
+    /// only that it failed (HTML "muted errors", VM::wasThrownMuted)
+    bool mutedErrors = false;
 };
 using ScriptFetchDone = std::function<void(ScriptFetchResult result)>;
 /**
@@ -260,8 +262,9 @@ public:
     
     // Script execution. `filename` names the script in stack traces and console
     // source links; `firstLine` is where the code starts in it (an inline
-    // script's line in its document).
-    ScriptResult evaluate(const std::string& code, const std::string& filename = "<script>", uint32_t firstLine = 1);
+    // script's line in its document); `mutedErrors`: see ScriptFetchResult.
+    ScriptResult evaluate(const std::string& code, const std::string& filename = "<script>", uint32_t firstLine = 1,
+                          bool mutedErrors = false);
     /// Runs a module script (<script type="module">): `url` is an external
     /// module's URL, empty for an inline one (which resolves against the page)
     ScriptResult evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine = 1);
@@ -306,6 +309,16 @@ public:
 
     /// Where external scripts come from. Without one they fail (error event).
     void setScriptFetcher(ScriptFetcher fetcher) { scriptFetcher_ = std::move(fetcher); }
+    /// Where the script a worker is made from comes from: it has to be of the
+    /// page's own origin, also after redirects. Without one: the script fetcher.
+    void setWorkerScriptFetcher(ScriptFetcher fetcher) { workerScriptFetcher_ = std::move(fetcher); }
+    /// Where module scripts and what they import come from, asked for with CORS:
+    /// `ordinary`, and `withCredentials` for crossorigin="use-credentials" ones.
+    /// Without them: the script fetcher.
+    void setModuleFetchers(ScriptFetcher ordinary, ScriptFetcher withCredentials) {
+        moduleFetcher_ = std::move(ordinary);
+        credentialedModuleFetcher_ = std::move(withCredentials);
+    }
     /**
      * @brief HTML "prepare the script element": decides whether `script`
      * runs (connected, not already started, a JavaScript or module type, not
@@ -531,8 +544,6 @@ public:
     /// The URL a request names as whose it is (FetchRequest::initiator): one
     /// without an origin for a page whose origin is opaque
     std::string initiatorUrl() const;
-    /// The URL its requests are judged by for SameSite cookies
-    std::string cookieInitiator() const;
     /// document.referrer: the Referer the document's request was sent with,
     /// empty for none. For about:srcdoc and about:blank in a frame, the URL of
     /// the page that made it, as its referrer policy leaves it. Any time
@@ -831,14 +842,15 @@ private:
     /// Compiles and runs `code`; `value` (optional) receives its completion
     /// value, `thrown` (optional) the exception that ended it
     ScriptResult run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
-                     Zepra::Runtime::Value* thrown = nullptr, uint32_t firstLine = 1);
+                     Zepra::Runtime::Value* thrown = nullptr, uint32_t firstLine = 1, bool mutedErrors = false);
     /// Reports a script's error to the console, at the position the engine gives
     void reportError(const std::string& text, const std::string& file, uint32_t line, uint32_t column = 0);
     /// Reports an uncaught value: an Error links to the first frame of its stack
-    void reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown);
+    /// `muted` (VM::wasThrownMuted): the console gets all of it, the page "Script error."
+    void reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown, bool muted);
     /// Lets the page handle an uncaught exception first (window.onerror,
     /// 'error' listeners); true when it did and nothing more is reported
-    bool pageHandlesError(const Zepra::Runtime::Value& thrown);
+    bool pageHandlesError(const Zepra::Runtime::Value& thrown, bool muted);
     /// The script position the running native function was called from
     void setCallerSource(ConsoleMessage& message) const;
     /// Hands a console entry to the message handler, else the text handler, else the terminal
@@ -916,8 +928,12 @@ private:
     int nextDynamicImport_ = 1;
     bool settleDynamicImports(TaskTurn& turn);
     std::string resolveModuleSpecifier(const std::string& specifier, const std::string& referrer);
-    void prefetchModule(const std::string& url);
-    ScriptFetchResult fetchModuleSource(const std::string& url);
+    /// The modules asked for with credentials; what they import is too
+    std::unordered_set<std::string> credentialedModules_;
+    const ScriptFetcher& moduleFetcherFor(const std::string& url) const;
+    /// Starts to fetch a module that `referrer` (a module's or the page's URL) imports
+    void prefetchModule(const std::string& url, const std::string& referrer);
+    ScriptFetchResult fetchModuleSource(const std::string& url, const std::string& referrer);
     /// The namespace of the module `specifier` names, evaluated (throws its error)
     Zepra::Runtime::Value importModule(const std::string& specifier, const std::string& referrer);
     /// Compiles and evaluates a module's source under `key` (its URL, or an
@@ -953,6 +969,7 @@ private:
     void startFetch(int id, bool xhr, const FetchRequest& request);
     /// `page`: a fetch of the page's own (fetchForPage), whose ids are counted apart from the scripts'
     bool waitForFetch(int id, bool page, FetchResponse& response, int timeoutMs);
+    void reportRefusal(const FetchResponse& response);
     void settleFetch(int id, const FetchResponse& response);
     void settleXhr(int id, const FetchResponse& response);
     void settleXhrNow(Zepra::Runtime::Object* xhr, const std::shared_ptr<XhrState>& state,
@@ -1006,7 +1023,7 @@ private:
     void navigateFromScript(const std::string& url, NavigationKind kind);
 
     // <script> elements (script_elements.cpp)
-    ScriptFetcher scriptFetcher_;
+    ScriptFetcher scriptFetcher_, workerScriptFetcher_, moduleFetcher_, credentialedModuleFetcher_;
     std::shared_ptr<ScriptInbox> scriptInbox_;
     /// The HTML spec's lists: defer scripts (parser order), scripts that run
     /// in insertion order (async = false), and the async set

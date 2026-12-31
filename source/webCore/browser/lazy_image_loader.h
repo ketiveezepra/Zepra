@@ -10,9 +10,13 @@
  *  - Requests for a URL already under way only add the box to the boxes
  *    waiting for it: a relayout's new boxes take over the loads of the boxes
  *    they replace instead of starting them again.
- *  - HTTP(S) images are fetched through the browser's fetcher (setFetcher:
- *    its fetch pool, HTTP cache, cookies and Network panel); data: and file:
- *    URLs are read on the decoder threads, which also decode everything.
+ *  - Images are fetched through the browser's fetcher only (setFetcher: its
+ *    rules, fetch pool, HTTP cache, cookies and Network panel); data: URLs are
+ *    read on the decoder threads, which also decode everything.
+ *  - What arrived for one document answers no other: an image under way or
+ *    failed is one document's, a decoded one that of its ImageRequester::partition.
+ *    Two of these may load the same image at once: the one that arrives second
+ *    takes over the first's texture, which other boxes show already.
  *  - Decoded images become GPU textures on the main thread and stay in an
  *    ImageTextureCache with a byte budget; textures no box shows go when
  *    the cache is over budget (trimTextures) or their tab closes.
@@ -43,13 +47,34 @@ namespace ZepraBrowser {
 struct LayoutBox;
 
 /**
- * @brief A URL waiting for a decoder thread
+ * @brief Who asks for an image. The browser gives both; the loader only
+ * compares them and hands `document` to the fetcher.
+ */
+struct ImageRequester {
+    uint64_t document = 0;     // names the document to the browser (its frame token)
+    std::string partition;     // documents with the same one share decoded images
+};
+
+/// An image as one document asks for it
+struct ImageRequest {
+    std::string url;
+    ImageRequester by;
+
+    /// What the loads under way and the failures are kept by. (A data: URL is
+    /// the same image for everyone.)
+    std::string key() const { return isData() ? url : std::to_string(by.document) + "\n" + url; }
+    /// What the decoded image is kept by
+    std::string cacheKey() const { return isData() ? url : by.partition + "\n" + url; }
+    bool isData() const { return url.compare(0, 5, "data:") == 0; }
+};
+
+/**
+ * @brief An image waiting for a decoder thread
  */
 struct PendingImage {
-    std::string url;
+    ImageRequest request;
     int priority = 0;          // higher loads first (viewport images)
     int tabId = -1;            // the tab that asked first
-    std::string pageUrl;       // the page that asked first (which cookies go with it)
     uint64_t sequence = 0;     // queue order: equal priorities load first come, first served
 
     bool operator<(const PendingImage& other) const {
@@ -74,18 +99,17 @@ public:
     LazyImageLoader() = default;
     ~LazyImageLoader();
 
-    /// An <img> for `box`. `pageUrl`: the page showing it (another site's
-    /// image gets no SameSite cookies). `boxW`/`boxH`: the most CSS px the box
+    /// An <img> for `box`. `by`: the document showing it. `boxW`/`boxH`: the most CSS px the box
     /// will be, when its style fixes it (0: not known), for decoding a smaller copy.
     void queueImage(LayoutBox* box, const std::string& url, int priority = 0, int tabId = -1,
-                    const std::string& pageUrl = {}, float boxW = 0, float boxH = 0);
+                    const ImageRequester& by = {}, float boxW = 0, float boxH = 0);
     /// A CSS background-image for a box (bgTextureId / bgSvgData); no
     /// placeholder, and a failed load leaves the box as it is
-    void queueBackground(LayoutBox* box, const std::string& url, int tabId = -1, const std::string& pageUrl = {});
+    void queueBackground(LayoutBox* box, const std::string& url, int tabId = -1, const ImageRequester& by = {});
     /// mask-image: url(...) for a box (maskSvgData; raster masks are not used)
-    void queueMask(LayoutBox* box, const std::string& url, int tabId = -1, const std::string& pageUrl = {});
+    void queueMask(LayoutBox* box, const std::string& url, int tabId = -1, const ImageRequester& by = {});
     void queueImageWithViewport(LayoutBox* box, const std::string& url, bool inViewport, int tabId = -1,
-                                const std::string& pageUrl = {});
+                                const ImageRequester& by = {});
 
     /// The tab navigated or closed: its boxes are gone and its loads not wanted
     void cancelTab(int tabId);
@@ -102,7 +126,7 @@ public:
      */
     void newPageLoad() { ++loadEpoch_; }
 
-    /// Fetches started so far (http(s) and file:// URLs; data: URLs are decoded
+    /// Fetches started so far (data: URLs are decoded
     /// in place and not counted). A URL already being fetched is not fetched
     /// again: its later requests wait for that fetch.
     uint64_t fetchCount() const { return fetchCount_.load(); }
@@ -123,8 +147,8 @@ public:
     /// call (one was painted, so its next frame needs a repaint); resets
     bool takeAnimationPainted() { bool painted = animationPainted_; animationPainted_ = false; return painted; }
 
-    /// The natural size of the image of `url` when it is here; false when not
-    bool naturalSize(const std::string& url, int& width, int& height);
+    /// The natural size of the image of `url` when it is here for `by`; false when not
+    bool naturalSize(const std::string& url, const ImageRequester& by, int& width, int& height);
 
     /// URLs waiting for a thread, being fetched or being decoded
     bool hasPending() const { return pendingCount_ > 0; }
@@ -138,22 +162,16 @@ public:
     static int defaultThreadCount();
 
     /**
-     * @brief Fetches an HTTP(S) image and calls `done` once, from any thread.
+     * @brief Fetches an image for `document` (ImageRequester) and calls `done`
+     * once, from any thread. What that document may load, and which cookies go
+     * with it, is the fetcher's to decide. Without one every image fails.
      * `visible`: the image is in the viewport (fetch it sooner). `wanted`
      * says whether any box still waits for it; a fetch that has not started
      * may skip the request when it says no.
      */
-    using Fetcher = std::function<void(const std::string& url, int tabId, const std::string& pageUrl, bool visible,
+    using Fetcher = std::function<void(const std::string& url, int tabId, uint64_t document, bool visible,
                                        std::function<bool()> wanted, std::function<void(ImageFetch)> done)>;
     void setFetcher(Fetcher fetcher) { fetcher_ = std::move(fetcher); }
-
-    /**
-     * @brief Whether the page in `tabId` may show the local file `url`
-     * (file:// images are read by the loader itself). Web pages may not;
-     * without a check every file:// image is refused.
-     */
-    using LocalFileCheck = std::function<bool(const std::string& url, int tabId)>;
-    void setLocalFileCheck(LocalFileCheck check) { localFileCheck_ = std::move(check); }
 
     /// GPU texture callbacks (main thread)
     using TextureCreator = std::function<uint32_t(int width, int height, const uint8_t* pixels)>;
@@ -193,13 +211,12 @@ public:
 
 private:
     std::string (*svgRewriter_)(const std::string& svg) = nullptr;
-    // A box waiting for a URL
+    // A box waiting for an image
     struct Waiter {
         LayoutBox* box = nullptr;
         bool background = false;   // fills box->bg*, no placeholder
         bool mask = false;         // fills box->mask* (SVG only)
         int tabId = -1;
-        std::string pageUrl;
         uint64_t generation = 0;      // cancelAll
         uint64_t tabGeneration = 0;   // cancelTab
         uint64_t treeGeneration = 0;  // layoutTreeReplaced
@@ -209,10 +226,12 @@ private:
         float boxW = 0, boxH = 0;  // the largest box size asked for (0 with fullSize)
         bool fullSize = false;     // some box has no known size: decode at natural size
         bool queued = false;       // a PendingImage or fetch is under way
+        bool refresh = false;      // asked for although cached: the new one takes the cached one's place
+        bool larger = false;       // the cached copy is too small for some box
     };
     // An image decoded on a worker, waiting for the main thread
     struct RawImage {
-        std::string url;
+        ImageRequest request;
         std::vector<uint8_t> pixels;   // RGBA, frames back to back; SVG: the document
         int width = 0, height = 0;     // natural size
         int textureWidth = 0, textureHeight = 0;
@@ -223,15 +242,17 @@ private:
     };
     // Fetched bytes waiting for a decoder thread
     struct DecodeJob {
-        std::string url;
+        ImageRequest request;
         ImageFetch fetch;
     };
 
-    void enqueue(LayoutBox* box, const std::string& url, int priority, int tabId, const std::string& pageUrl,
-                 bool background, bool mask, float boxW, float boxH);
+    /// Why an image that is cached is fetched all the same
+    enum class Refetch { No, Refresh, Larger };
+    void enqueue(LayoutBox* box, ImageRequest request, int priority, int tabId, bool background, bool mask,
+                 float boxW, float boxH, Refetch refetch = Refetch::No);
     size_t destroyEvicted(std::vector<ImageTextureCache::Evicted> evicted);
 
-    // URLs that failed in this page load (loadEpoch_): later requests get the
+    // Images that failed in this page load (loadEpoch_), by ImageRequest::key(): later requests get the
     // placeholder at once instead of fetching again on every relayout
     struct FailedImage {
         std::string text;
@@ -239,18 +260,18 @@ private:
         uint64_t loadEpoch = 0;
     };
     std::unordered_map<std::string, FailedImage> failed_;   // guarded by cacheMutex_
-    void rememberFailure(const std::string& url, const std::string& text, uint32_t color);
-    /// The placeholder for a URL that failed in this page load, if it did
-    bool findFailed(const std::string& url, FailedImage& out);
+    void rememberFailure(const ImageRequest& request, const std::string& text, uint32_t color);
+    /// The placeholder for an image that failed in this page load, if it did
+    bool findFailed(const ImageRequest& request, FailedImage& out);
     std::atomic<uint64_t> fetchCount_{0};
-    bool findCached(const std::string& url, int tabId, float boxW, float boxH, ImageCacheEntry& out, bool& refetch);
+    bool findCached(const ImageRequest& request, int tabId, float boxW, float boxH, ImageCacheEntry& out, Refetch& refetch);
     bool waiterAlive(const Waiter& waiter);
-    bool anyWaiterAlive(const std::string& url);
+    bool anyWaiterAlive(const std::string& key);
     void workerThread();
     void loadPending(const PendingImage& pending);
-    void decode(const std::string& url, const uint8_t* data, size_t size, const std::string& contentType);
+    void decode(const ImageRequest& request, const uint8_t* data, size_t size, const std::string& contentType);
     void finishRaw(RawImage raw);
-    void finishError(const std::string& url, const std::string& error, const char* text, uint32_t color);
+    void finishError(const ImageRequest& request, const std::string& error, const char* text, uint32_t color);
     uint64_t tabGeneration(int tabId);
     uint64_t treeGeneration(int tabId);
 
@@ -263,7 +284,8 @@ private:
     std::atomic<void (*)()> resultNotifier_{nullptr};
     mutable bool animationPainted_ = false;   // main thread
 
-    std::unordered_map<std::string, Waiting> waiting_;
+    uint64_t replaced_ = 0;   // main thread: names the cache entries of replaced textures
+    std::unordered_map<std::string, Waiting> waiting_;   // by ImageRequest::key()
     std::mutex waitingMutex_;
 
     std::vector<RawImage> rawImages_;
@@ -278,7 +300,6 @@ private:
     std::atomic<bool> running_{false};
 
     Fetcher fetcher_;
-    LocalFileCheck localFileCheck_;
     TextureCreator textureCreator_;
     TextureUpdater textureUpdater_;
     TextureDestroyer textureDestroyer_;

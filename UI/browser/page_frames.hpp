@@ -248,6 +248,7 @@ struct FramePage {
     FrameSandbox sandbox;                  ///< of the document in it
     FramePolicy::SandboxLimits limits;     ///< the same sandbox, what the browser alone has to know
     bool blank = true;                     ///< the document is an empty about:blank
+    bool errorPage = false;                ///< the document is the browser's: what was to come did not load
     bool scriptsWanted = false;            ///< a script asked for the blank page's window
 
     // The element's attributes as last looked at
@@ -594,6 +595,7 @@ static void markFrameDead(FramePage& frame, bool withTab) {
     if (frame.loadCancel) frame.loadCancel->store(true);
     frame.next.reset();
     frameStoppedLoading(frame);
+    revokeDocuments(frame.id);
     if (wasDead) return;
     if (Tab* tab = tabById(frame.tab)) tab->joint.forget(frame.id);
     for (auto& [id, child] : g_frames) if (child->parent == frame.id) markFrameDead(*child, withTab);
@@ -645,6 +647,7 @@ static void retireFrameDocument() {
     clearPageSelection();
     g_pageLoads.erase(frame.id);
     g_pageResources.erase(frame.id);
+    revokeDocuments(frame.id);
     g_pageFrames.erase(frame.id);
     frame.scriptsWanted = false;
     frame.scrollY = frame.reportedScrollY = 0;
@@ -704,6 +707,7 @@ static void sweepFrames(bool closing = false) {
         ZepraBrowser::UA::forget(id);
         g_pageLoads.erase(id);
         g_pageResources.erase(id);
+        revokeDocuments(id);
         g_pageFrames.erase(id);
         g_frames.erase(id);
         forgetFrameTab(id);
@@ -892,6 +896,12 @@ static bool frameShowsDocument(int pageId, uint64_t documentId) {
     return frame && frame->documentId == documentId;
 }
 static bool frameWaitsForScripts() { return g_frame && g_frame->blank && !g_frame->scriptsWanted; }
+static bool showsErrorPage() {
+    if (g_frame) return g_frame->errorPage;
+    const Tab* tab = tabById(g_activeTabId);
+    return tab && tab->showingErrorPage;
+}
+static int parentOfFrame() { return g_frame ? g_frame->parent : 0; }
 static bool frameHasOpaqueOrigin() { return g_frame && g_frame->sandbox.opaqueOrigin; }
 /// A page the frame in place opens would have to keep its sandbox: a tab cannot
 /// have one, so it opens none
@@ -1151,7 +1161,10 @@ static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::We
     if (request.kind == NavigationKind::SameDocument) {
         if (!mayShowAddress(*frame, request.url)) return true;
         PageScope page(pageId);
-        if (page && addressHasOrigin(frame->documentUrl)) g_currentUrl = request.url;
+        if (page && addressHasOrigin(frame->documentUrl)) {
+            g_currentUrl = request.url;
+            documentUrlChanged();
+        }
         frame->documentUrl = request.url;
         return true;
     }
@@ -1276,6 +1289,7 @@ static void showDocument(FramePage& frame, FrameDocument shown) {
     frame.sandbox = shown.sandbox;
     frame.limits = shown.limits;
     frame.originKey = shown.sandbox.opaqueOrigin ? originKeyFor({}) : std::move(shown.originKey);
+    frame.errorPage = shown.error;
     frame.blank = isBlankAddress(shown.url) && shown.html == kBlankPage;
     frame.documentUrl = std::move(shown.url);
     frame.fallbackBase = std::move(shown.fallbackBase);
@@ -1416,8 +1430,13 @@ static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to, cons
     options.kind = Zepra::WebCore::ResourceKind::Document;
     options.frame = true;
     options.tabId = frame.id;
+    // (a frame of one of the browser's own pages names no initiator)
+    options.requester = Sec::schemeOf(to.asking.url) == "zepra" ? ZepraBrowser::Broker::Requester::BrowserPage
+                                                                : ZepraBrowser::Broker::Requester::Site;
     options.initiator = to.asking.initiator;
     options.pageUrl = to.asking.url;
+    // (the page around may be a data: or sandboxed one that is itself in a secure page)
+    options.insideSecurePage = pageIsInsideSecurePage(frame.parent);
     options.referrerPolicy = to.referrerPolicy;
     if (to.post) {
         options.method = "POST";
@@ -1428,7 +1447,6 @@ static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to, cons
     options.onRedirect = [policies = policiesOfPage(frame.parent),
                           around = urlOfPage(frame.parent)](Zepra::Networking::RedirectHop& hop) {
         if (Sec::pageMayLoad(around, hop.toUrl, Sec::RequestKind::Frame) &&
-            Sec::mixedContentCheck(around, hop.toUrl, Sec::RequestKind::Frame) != Sec::MixedContent::Block &&
             FramePolicy::mayFrame(policies, around, hop.toUrl, true))
             return true;
         hop.blockReason = "The page around the frame may not show " + hop.toUrl;
@@ -1472,7 +1490,10 @@ static void startFrameLoad(FramePage& frame) {
         if (g_scriptContext) g_scriptContext->navigateToFragment(to.url, replace);
         else if (to.url != frame.documentUrl) commitHistoryRecord(frame.id, frame.documentId, {to.url, nullptr, false}, !replace);
         frame.documentUrl = to.url;
-        if (addressHasOrigin(to.url)) g_currentUrl = to.url;
+        if (addressHasOrigin(to.url)) {
+            g_currentUrl = to.url;
+            documentUrlChanged();
+        }
         scrollToFragment(Sec::fragmentOf(to.url));
         return;
     }
@@ -1555,7 +1576,8 @@ static void startFrameLoad(FramePage& frame) {
     if (!Sec::pageMayLoad(around, to.url, Sec::RequestKind::Frame) ||
         !Sec::pageMayLoad(to.asking.url, to.url, Sec::RequestKind::Frame))
         refused = "The page may not show this address.";
-    else if (Sec::mixedContentCheck(around, to.url, Sec::RequestKind::Frame) == Sec::MixedContent::Block)
+    else if (Sec::mixedContentCheck(pageIsInsideSecurePage(frame.parent) ? "https:" : around, to.url,
+                                    Sec::RequestKind::Frame) == Sec::MixedContent::Block)
         refused = "A secure page may not show an insecure one.";
     else if (!FramePolicy::mayFrame(policiesOfPage(frame.parent), around, to.url))
         refused = "The page's Content Security Policy does not allow it.";
@@ -1777,6 +1799,7 @@ public:
             if (!load.html) load.html = std::make_shared<const std::string>(kBlankPage);
             load.url = g_currentUrl;
             load.pageId = frame->documentId;
+            load.token = pageToken();
             startPageScripts(pageId, load);
         }
         pumpPageLoad();   // a blank page is complete at once
@@ -1788,9 +1811,6 @@ public:
     std::string fallbackBaseOf(FrameId frame) override {
         const FramePage* page = framePage((int)frame);
         return page ? page->fallbackBase : std::string();
-    }
-    std::string cookieInitiatorOf(FrameId frame, const std::string& url) override {
-        return cookieInitiator((int)frame, url);
     }
     bool initialLoadFired(FrameId id) override {
         FramePage* frame = framePage((int)id);

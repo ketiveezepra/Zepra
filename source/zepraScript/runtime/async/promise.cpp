@@ -30,6 +30,8 @@ bool catchAsValue(VM* vm, const std::function<void()>& body, Value& thrown) {
         throw;  // Execution limits end the run; no script code may observe them
     } catch (const ThrownException& e) {
         thrown = e.value();
+        // (running the script's `finally` and iterator closes may have come between)
+        if (vm) vm->noteThrow(thrown, e.muted());
     } catch (const JSError& e) {
         thrown = errorValue(vm, e.type(), e.what());
     } catch (const std::exception& e) {
@@ -119,6 +121,13 @@ void Promise::reject(const Value& reason) {
     settle(PromiseState::Rejected, reason);
 }
 
+void Promise::rejectThrown(const Value& reason) {
+    if (alreadyResolved_) return;
+    alreadyResolved_ = true;
+    VM* running = VM::current();
+    settle(PromiseState::Rejected, reason, running && running->wasThrownMuted(reason));
+}
+
 // The body of a promise resolve function once its record allows the call
 void Promise::resolveUnchecked(const Value& resolution) {
     if (state_ != PromiseState::Pending) return;
@@ -136,7 +145,7 @@ void Promise::resolveUnchecked(const Value& resolution) {
     if (!catchAsValue(owner, [&] {
             then = owner ? owner->getMember(resolution, "then") : resolution.asObject()->get("then");
         }, thrown)) {
-        settle(PromiseState::Rejected, thrown);
+        settle(PromiseState::Rejected, thrown, owner && owner->wasThrownMuted(thrown));
         return;
     }
     if (!isCallableValue(then)) {
@@ -146,20 +155,28 @@ void Promise::resolveUnchecked(const Value& resolution) {
     // A thenable is followed from a job of its own (NewPromiseResolveThenableJob)
     Promise* self = this;
     enqueue([self, resolution, then, owner] {
-        auto functions = self->createResolvingFunctions();
+        auto resolved = std::make_shared<bool>(false);
+        auto functions = self->createResolvingFunctions(resolved);
         Value error;
         if (!catchAsValue(owner, [&] {
                 callValue(owner, then, resolution,
                           {Value::object(functions.first), Value::object(functions.second)});
-            }, error)) {
-            callValue(owner, Value::object(functions.second), Value::undefined(), {error});
+            }, error) && !*resolved) {
+            *resolved = true;
+            self->settle(PromiseState::Rejected, error, owner && owner->wasThrownMuted(error));
         }
     }, {self, cellOf(resolution), cellOf(then)});
 }
 
 void Promise::settle(PromiseState state, const Value& value) {
+    VM* running = state == PromiseState::Rejected ? VM::current() : nullptr;
+    settle(state, value, running && (running->wasThrownMuted(value) || running->runsMutedScript()));
+}
+
+void Promise::settle(PromiseState state, const Value& value, bool muted) {
     if (state_ != PromiseState::Pending) return;
     state_ = state;
+    muted_ = muted;
     result_ = value;
     gcWrite(value);
     if (state == PromiseState::Rejected && !isHandled_) {
@@ -170,8 +187,7 @@ void Promise::settle(PromiseState state, const Value& value) {
     for (const Reaction& reaction : reactions) enqueueReaction(reaction);
 }
 
-std::pair<Function*, Function*> Promise::createResolvingFunctions() {
-    auto alreadyResolved = std::make_shared<bool>(false);
+std::pair<Function*, Function*> Promise::createResolvingFunctions(std::shared_ptr<bool> alreadyResolved) {
     Promise* self = this;
     // Made for this promise at run time: freed with it
     auto* resolveFn = collectable(new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
@@ -200,7 +216,20 @@ void Promise::enqueueReaction(const Reaction& reaction) {
     VM* owner = vm();
     std::vector<const GCCell*> retained = reaction.cells();
     if (const GCCell* c = cellOf(argument)) retained.push_back(c);
-    enqueue([reaction, fulfilled, argument, owner] {
+    enqueue([reaction, fulfilled, argument, owner, muted = muted_] {
+        // A rejection that is passed on stays what it was, and a job that
+        // runs no script of its own belongs to the one that asked for it
+        const Value& script = fulfilled ? reaction.onFulfilled : reaction.onRejected;
+        const bool runsScript = !reaction.isNative && isCallableValue(script) &&
+                                !static_cast<Function*>(script.asObject())->isNative();
+        struct Belongs {
+            VM* vm;
+            ~Belongs() { if (vm) vm->jobOfMutedScript_ = false; }
+        } belongs{owner};
+        if (owner && !runsScript) {
+            owner->jobOfMutedScript_ = reaction.ofMutedScript;
+            if (!fulfilled) owner->noteThrow(argument, muted);
+        }
         if (reaction.isNative) {
             const auto& continuation = fulfilled ? reaction.nativeFulfilled : reaction.nativeRejected;
             if (continuation) continuation(argument);
@@ -233,6 +262,7 @@ void Promise::addReactions(const Value& onFulfilled, const Value& onRejected, co
     reaction.onFulfilled = onFulfilled;
     reaction.onRejected = onRejected;
     reaction.capability = capability;
+    if (const VM* running = VM::current()) reaction.ofMutedScript = running->runsMutedScript();
     if (state_ == PromiseState::Pending) {
         reactions_.push_back(std::move(reaction));
         for (const GCCell* c : reactions_.back().cells()) gcWrite(c);

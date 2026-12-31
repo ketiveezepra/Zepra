@@ -520,15 +520,14 @@ void FrameRealm::install() {
         host_->focus(inner ? inner : frame_);
     };
     dom->setFrameHooks(std::move(hooks));
-    dom->setCookieUrlSource([this]() -> std::string {
-        if (discarded_) return {};   // (a document without a window has no cookies)
+    dom->setCookieCheck([this] {
+        if (discarded_) return false;   // (a document without a window has no cookies)
         if (page_.opaqueOrigin()) {
             page_.domBindings()->raise("SecurityError", "Failed to use the 'cookie' property of 'Document': The document "
                                                         "is sandboxed or has no origin.");
         }
-        return page_.originUrl();
+        return true;
     });
-    dom->setCookieInitiatorSource([this](const std::string& url) { return host_->cookieInitiatorOf(frame_, url); });
 }
 
 void FrameRealm::fireInitialLoad(DOMElement* element, FrameId inner) {
@@ -854,11 +853,6 @@ void ScriptContext::fireFrameElementLoad(DOMElement* frameElement) {
     fireDelayedLoadEvent();
 }
 
-std::string ScriptContext::cookieInitiator() const {
-    const std::string url = initiatorUrl();
-    return frames_ && !discarded_ ? frames_->host().cookieInitiatorOf(frameId(), url) : url;
-}
-
 std::string ScriptContext::initiatorUrl() const {
     return opaqueOrigin_ ? "about:srcdoc" : originUrl();
 }
@@ -915,6 +909,8 @@ void ScriptContext::frameDiscarded() {
     leavePipes();
     // The browser's side of the page is going: nothing of it is asked again
     scriptFetcher_ = nullptr;
+    workerScriptFetcher_ = nullptr;
+    moduleFetcher_ = credentialedModuleFetcher_ = nullptr;
     fetchHandler_ = nullptr;
     navigationHandler_ = nullptr;
     historyHost_ = {};
