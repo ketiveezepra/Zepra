@@ -452,6 +452,38 @@ TEST_F(PlatformApis, BroadcastChannelInterface) {
               "InvalidStateError");
 }
 
+// Old polyfills put classes of their own in place of the browser's; what the
+// browser makes must not be built from them (LinkedIn's start page, 2026-12-31)
+TEST_F(PlatformApis, ClassesThePageReplacesAreNotUsedByTheBrowser) {
+    Page page;
+    EXPECT_EQ(page.eval(R"JS(
+        var Mine = function () { this.listeners = {}; };
+        Mine.prototype.addEventListener = function () { throw new Error('the page\'s own'); };
+        window.EventTarget = Mine;
+        window.Event = function () { throw new Error('the page\'s own'); };
+        window.MessageEvent = window.CustomEvent = window.ProgressEvent = window.Event;
+        Array.from = function () { return []; };   // Prototype.js's cannot read a Set
+        var out = [], heard = [];
+        var listen = function (name, make, type) {
+            try { make().addEventListener(type, function (e) { heard.push(name + ':' + e.type); }); out.push(name); }
+            catch (e) { out.push(name + ' threw ' + e.message); }
+        };
+        var controller = new AbortController(), reader = new FileReader();
+        listen('channel', function () { return new BroadcastChannel('replaced'); }, 'message');
+        listen('signal', function () { return controller.signal; }, 'abort');
+        listen('reader', function () { return reader; }, 'load');
+        listen('port', function () { return new MessageChannel().port1; }, 'message');
+        controller.abort();
+        var custom = document.createEvent('CustomEvent');
+        custom.initCustomEvent('own', false, true, 7);
+        out.push(custom.type + custom.detail);
+        new MessageChannel().port1.dispatchEvent(custom);
+        document.body.appendChild(document.createElement('i'));
+        out.push(document.evaluate('//i', document, null, 7, null).snapshotLength);
+        out.concat(heard).join())JS"),
+              "channel,signal,reader,port,own7,1,signal:abort");
+}
+
 TEST_F(PlatformApis, BroadcastChannelReachesOtherChannelsOfTheOriginButNotTheSender) {
     Page a, b("https://example.test/other/page.html"), foreign("https://other.test/index.html");
     const char* listen = R"JS(

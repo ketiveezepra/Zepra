@@ -1288,7 +1288,7 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
                                 tokenListProto_, nodeListProto_, collectionProto_, formControlsProto_, optionsProto_, eventProto_, uiEventProto_, mouseEventProto_, dragEventProto_,
                                 pointerEventProto_, wheelEventProto_, touchEventProto_,
                                 styleDeclarationProto_, domRectProto_, matrixProto_, pointProto_, keyboardEventProto_, inputEventProto_,
-                                focusEventProto_, submitEventProto_, messageEventProto_, errorEventProto_,
+                                focusEventProto_, submitEventProto_, messageEventProto_, customEventProto_, errorEventProto_,
                                 promiseRejectionEventProto_,
                                 listItemFn_, listNamedItemFn_,
                                 attrNamedItemFn_, allCollection_, mediaQueryListEventProto_}) {
@@ -3423,14 +3423,12 @@ void DOMBindings::installDocumentInterface() {
         std::string kind = lower(argString(info, 0));
         Object* proto = kind.rfind("mouse", 0) == 0 ? mouseEventProto_ : eventProto_;
         // The legacy interface names (createEvent('CustomEvent').initCustomEvent(...))
-        static const std::pair<const char*, const char*> kInterfaces[] = {
-            {"customevent", "CustomEvent"}, {"uievent", "UIEvent"}, {"uievents", "UIEvent"},
-            {"keyboardevent", "KeyboardEvent"}, {"focusevent", "FocusEvent"}, {"inputevent", "InputEvent"}};
-        for (const auto& [legacy, name] : kInterfaces) {
-            if (kind != legacy) continue;
-            Value ctor = vm_->getGlobal(name);
-            Value p = ctor.isObject() ? vm_->getMember(ctor, "prototype") : Value::undefined();
-            if (p.isObject()) proto = p.asObject();
+        // are the browser's: old polyfills put a class of their own at window.CustomEvent
+        const std::pair<const char*, Object*> interfaces[] = {
+            {"customevent", customEventProto_}, {"uievent", uiEventProto_}, {"uievents", uiEventProto_},
+            {"keyboardevent", keyboardEventProto_}, {"focusevent", focusEventProto_}, {"inputevent", inputEventProto_}};
+        for (const auto& [legacy, own] : interfaces) {
+            if (kind == legacy && own) proto = own;
         }
         EventObject* e = newEvent(proto, "", Value::undefined());
         return Value::object(e);
@@ -4125,7 +4123,7 @@ void DOMBindings::installEvents() {
         return proto;
     };
     eventInterface("Event", nullptr);
-    Object* custom = eventInterface("CustomEvent", eventProto_);
+    Object* custom = customEventProto_ = eventInterface("CustomEvent", eventProto_);
     method(custom, "initCustomEvent", 4, [](const FunctionCallInfo& info) -> Value {
         EventObject* e = thisEvent(info, "initCustomEvent");
         e->type = argString(info, 0);

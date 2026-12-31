@@ -1928,6 +1928,9 @@ var IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObser
 // attributes). Small and spec-shaped; enough for libraries to boot.
 const char* const kPlatformShims = R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event, ProgressEvent = globalThis.ProgressEvent;
   var def = __zepraDefineGlobal;
   var has = function (name) { return typeof window[name] !== 'undefined'; };
   var proto = function (C, methods) { for (var k in methods) Object.defineProperty(C.prototype, k, { value: methods[k], writable: true, configurable: true }); };
@@ -3472,6 +3475,9 @@ const char* const kPlatformShims = R"JS(
 })();
 // ---- More platform pieces sites test for (survey of 46 sites) ----
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var Event = globalThis.Event;
   var def = __zepraDefineGlobal;
   var has = function (name) { return typeof window[name] !== 'undefined'; };
   var method = function (target, name, fn) {

@@ -499,6 +499,7 @@ private:
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
     Zepra::Runtime::Object* submitEventProto_ = nullptr;
     Zepra::Runtime::Object* messageEventProto_ = nullptr;
+    Zepra::Runtime::Object* customEventProto_ = nullptr;
     Zepra::Runtime::Object* errorEventProto_ = nullptr;
     Zepra::Runtime::Object* promiseRejectionEventProto_ = nullptr;
     bool reportingError_ = false;   ///< an error or unhandledrejection event is being dispatched

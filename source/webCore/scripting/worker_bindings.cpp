@@ -762,12 +762,16 @@ void stackTop(const std::string& stack, std::string& file, int& line, int& colum
 
 const char* const kPageWorkerScript = R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var EventTarget = globalThis.EventTarget, Event = globalThis.Event;
+  var classes = { Event: Event, MessageEvent: window.MessageEvent, ErrorEvent: window.ErrorEvent };
   var create = __zepraWorkerCreate, post = __zepraWorkerPost, kill = __zepraWorkerTerminate;
   var hidden = function (target, name, value) {
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
   var makeEvent = function (type, ctorName, props, cancelable) {
-    var ev = null, C = typeof window[ctorName] === 'function' ? window[ctorName] : null;
+    var ev = null, C = typeof classes[ctorName] === 'function' ? classes[ctorName] : null;
     try { if (C) ev = new C(type, { cancelable: !!cancelable }); } catch (e) { ev = null; }
     if (!ev) { try { ev = new Event(type, { cancelable: !!cancelable }); } catch (e) { ev = null; } }
     if (!ev) {

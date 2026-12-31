@@ -492,6 +492,9 @@ void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedi
 const char* MediaRegistry::shimSource() {
     return R"JS(
 (function () {
+  // Kept from here on: a page may put its own class in their place (old
+  // polyfills do), and what is made below still has to be the browser's
+  var Event = globalThis.Event;
   if (typeof HTMLMediaElement === 'undefined' || typeof __zepraMedia === 'undefined') return;
   var N = __zepraMedia;
   var MP = HTMLMediaElement.prototype;

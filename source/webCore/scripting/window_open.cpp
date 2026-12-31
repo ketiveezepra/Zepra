@@ -294,7 +294,10 @@ bool ScriptContext::beforeUnloadWantsConfirm() {
     };
   }
   try {
-    var e = new Event('beforeunload', { cancelable: true });
+    // (not new Event: the page may have put its own class there)
+    var e;
+    try { e = document.createEvent('Event'); e.initEvent('beforeunload', false, true); }
+    catch (err) { e = new Event('beforeunload', { cancelable: true }); }
     // BeforeUnloadEvent.returnValue is a string: a non-empty one asks
     var rv = '';
     try {
