@@ -1224,7 +1224,7 @@ TEST(NetworkEventStream, AServerThatTakesNoAnswersIsWaitedFor) {
     ASSERT_EQ(wire->get(request).status, 200);
     // Once nothing more fits between the two, the reads are far apart
     int reads = 1000;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(kFillSeconds);
     while (reads > 20 && std::chrono::steady_clock::now() < end) {
         reads = 0;
         const auto second = std::chrono::steady_clock::now() + std::chrono::seconds(1);

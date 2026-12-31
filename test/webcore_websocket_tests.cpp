@@ -640,7 +640,7 @@ TEST(WebSocketConnectionTest, TlsRecordsWithoutDataHoldNobody) {
         if (!reads) {
             // Once nothing more fits between the two, both sleep
             double busy = 1;
-            for (int second = 0; second < 8 && busy > 0.2; ++second) {
+            for (int second = 0; second < kFillSeconds && busy > 0.2; ++second) {
                 const std::clock_t before = std::clock();
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 busy = double(std::clock() - before) / CLOCKS_PER_SEC;

@@ -25,6 +25,11 @@
 
 namespace LoopbackServer {
 
+/// How long it may take until nothing more fits between a client and a server
+/// that reads nothing: the system holds megabytes, which small records fill
+/// slowly on a busy machine under the sanitizers
+inline constexpr int kFillSeconds = 60;
+
 /// Made and trusted once per program
 class TestCertificate {
 public:
@@ -44,9 +49,11 @@ private:
         X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
         X509_gmtime_adj(X509_getm_notAfter(cert), 86400);
         X509_set_pubkey(cert, key);
-        X509_NAME* name = X509_get_subject_name(cert);
+        X509_NAME* name = X509_NAME_new();   // (the certificate's own is const in newer OpenSSL)
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+        X509_set_subject_name(cert, name);
         X509_set_issuer_name(cert, name);
+        X509_NAME_free(name);
         X509V3_CTX about;
         X509V3_set_ctx_nodb(&about);
         X509V3_set_ctx(&about, cert, cert, nullptr, nullptr, 0);
@@ -108,7 +115,7 @@ public:
     /// Records without data, each of which the client has to answer, until it
     /// leaves or the test gives up. `reads` false: nobody takes the answers.
     void sendKeyUpdates(bool reads) {
-        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPatienceMs);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(kFillSeconds);
         while (std::chrono::steady_clock::now() < end) {
             for (int i = 0; i < 200; ++i) {
                 SSL_key_update(ssl_, SSL_KEY_UPDATE_REQUESTED);
