@@ -491,7 +491,8 @@ static void saveFrameDownload(int tabId, const std::string& pageUrl, Broker::Doc
         return;
     }
     if (gesture) {
-        g_downloads.saveResponse(file.url, file.contentType, file.disposition, std::move(file.body));
+        if (file.tooLarge) g_downloads.start(file.url);   // (its body is not here)
+        else g_downloads.saveResponse(file.url, file.contentType, file.disposition, std::move(file.body));
         openPanel(SidebarPanel::Downloads);
         return;
     }
@@ -499,7 +500,7 @@ static void saveFrameDownload(int tabId, const std::string& pageUrl, Broker::Doc
     request.tabId = tabId;
     request.url = file.url;
     request.pageUrl = pageUrl;
-    request.haveBody = true;
+    request.haveBody = !file.tooLarge;
     request.mimeType = file.contentType;
     request.contentDisposition = file.disposition;
     request.body = std::make_shared<std::string>(std::move(file.body));

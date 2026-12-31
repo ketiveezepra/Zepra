@@ -6,6 +6,9 @@
  */
 
 #include <gtest/gtest.h>
+#include <openssl/ec.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include "nxhttp.h"
 #include <string>
 #include <cstring>
@@ -683,6 +686,7 @@ TEST(HttpFraming, BadStatusLineAndBadContentLength) {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -997,6 +1001,347 @@ TEST(HttpRedirectHook, SeesEachHopAndCanStopIt) {
     EXPECT_EQ(moved.bodyString(), "hello /elsewhere");
 }
 #endif // !_WIN32
+
+// =============================================================================
+// Requests that are stopped: HttpRequest::setBodyProgress
+// =============================================================================
+
+#ifndef _WIN32
+namespace {
+
+using namespace std::chrono_literals;
+using Zepra::Networking::BodyProgress;
+using Zepra::Networking::HttpMethod;
+using Zepra::Networking::HttpRequest;
+using Zepra::Networking::HttpResponse;
+using Zepra::Networking::NetErrorKind;
+
+double secondsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+/// Each connection is `serve`'s, once the head of its request is read (or at
+/// once with `raw`). It says when a client is gone.
+class ScriptedServer {
+public:
+    class Client {
+    public:
+        Client(int fd, const std::atomic<bool>& stop) : fd(fd), stop_(stop) {}
+        /// False: the client closed the connection, or the test is over
+        bool send(const std::string& bytes) {
+            for (size_t at = 0; at < bytes.size();) {
+                pollfd pfd = {fd, POLLOUT, 0};
+                if (stop_) return false;
+                if (poll(&pfd, 1, 20) <= 0) continue;
+                const long n = ::send(fd, bytes.data() + at, bytes.size() - at, MSG_DONTWAIT);
+                if (n <= 0) return false;
+                at += (size_t)n;
+                sent += (size_t)n;
+            }
+            return true;
+        }
+        /// Until the client closes; false when the test is over first
+        bool waitForEnd() {
+            char byte;
+            while (!stop_) {
+                pollfd pfd = {fd, POLLIN, 0};
+                if (poll(&pfd, 1, 20) > 0 && recv(fd, &byte, 1, 0) <= 0) return true;
+            }
+            return false;
+        }
+        /// Reads nothing, until the test is over
+        void ignore() {
+            while (!stop_) std::this_thread::sleep_for(10ms);
+        }
+        const int fd;
+        std::string path;
+        size_t sent = 0;
+
+    private:
+        const std::atomic<bool>& stop_;
+    };
+    using Serve = std::function<void(Client&)>;
+
+    explicit ScriptedServer(Serve serve, bool raw = false) : serve_(std::move(serve)), raw_(raw) {
+        signal(SIGPIPE, SIG_IGN);
+        listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(addr);
+        if (bind(listenFd_, (sockaddr*)&addr, len) != 0 || listen(listenFd_, 8) != 0) return;
+        getsockname(listenFd_, (sockaddr*)&addr, &len);
+        host = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+        thread_ = std::thread([this] {
+            while (!stop_) {
+                pollfd pfd = {listenFd_, POLLIN, 0};
+                if (poll(&pfd, 1, 20) <= 0) continue;
+                const int fd = accept(listenFd_, nullptr, nullptr);
+                if (fd < 0) continue;
+                clients_.emplace_back([this, fd] {
+                    Client client(fd, stop_);
+                    std::string head;
+                    char byte;
+                    while (!raw_ && head.find("\r\n\r\n") == std::string::npos && recv(fd, &byte, 1, 0) == 1) head += byte;
+                    if (!raw_) client.path = head.substr(head.find(' ') + 1, head.find(' ', head.find(' ') + 1) - head.find(' ') - 1);
+                    serve_(client);
+                    close(fd);
+                });
+            }
+        });
+    }
+    ~ScriptedServer() {
+        stop_ = true;
+        if (thread_.joinable()) thread_.join();
+        for (std::thread& client : clients_) client.join();
+        close(listenFd_);
+    }
+    std::string host;
+
+private:
+    const Serve serve_;
+    const bool raw_;
+    int listenFd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::vector<std::thread> clients_;
+    std::thread thread_;
+};
+
+/// Its time limits are far longer than any of these tests may take
+HttpResponse sendWatched(const std::string& url, Zepra::Networking::BodyProgressCallback progress,
+                         HttpMethod method = HttpMethod::GET, const std::string& body = {}) {
+    Zepra::Networking::HttpClientConfig config = localConfig();
+    config.connectTimeoutMs = 20000;
+    config.readTimeoutMs = 20000;
+    config.verifySsl = false;
+    config.followRedirects = true;
+    HttpRequest request(method, url);
+    if (!body.empty()) request.setBody(body);
+    request.setBodyProgress(std::move(progress));
+    return Zepra::Networking::HttpClient(config).send(request);
+}
+
+const std::string kOkHead = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
+
+}  // namespace
+
+TEST(HttpBodyProgress, AnEndlessBodyIsStopped) {
+    std::atomic<size_t> sent{0};
+    std::atomic<bool> closed{false};
+    ScriptedServer server([&](ScriptedServer::Client& client) {
+        const bool chunked = client.path == "/chunked";
+        const std::string part(65536, 'x');
+        client.send(kOkHead + (chunked ? "Transfer-Encoding: chunked\r\n\r\n" : "\r\n"));
+        while (client.sent < (64u << 20) && client.send(chunked ? "10000\r\n" + part + "\r\n" : part)) {}
+        closed = client.sent < (64u << 20);
+        sent = client.sent;
+    });
+    for (const char* path : {"/endless", "/chunked"}) {
+        closed = false;
+        uint64_t most = 0;
+        const HttpResponse response = sendWatched("http://" + server.host + path, [&](const BodyProgress& body) {
+            EXPECT_GE(body.held, most);
+            EXPECT_EQ(body.announced, -1);
+            most = body.held;
+            return body.held < (1u << 20);
+        });
+        EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped) << path;
+        EXPECT_EQ(response.statusCode(), 200);
+        EXPECT_EQ(response.header("Content-Type"), "text/plain");
+        EXPECT_TRUE(response.body().empty());
+        EXPECT_GE(most, 1u << 20);
+        EXPECT_LE(most, (1u << 20) + 65536);
+        const auto start = std::chrono::steady_clock::now();
+        while (!closed && secondsSince(start) < 5) std::this_thread::sleep_for(5ms);
+        EXPECT_TRUE(closed) << path << ": the connection stayed open for " << sent << " bytes";
+    }
+}
+
+TEST(HttpBodyProgress, TrailersWithoutEndAreStopped) {
+    ScriptedServer server([](ScriptedServer::Client& client) {
+        client.send(kOkHead + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n");
+        while (client.send("X-More: 1\r\n")) {}
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const HttpResponse response = sendWatched("http://" + server.host + "/", [&](const BodyProgress& body) {
+        EXPECT_LE(body.held, 3u);
+        return secondsSince(start) < 0.3;
+    });
+    EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped);
+    EXPECT_LT(secondsSince(start), 3);
+}
+
+TEST(HttpBodyProgress, TheAnnouncedSizeIsKnownBeforeTheBody) {
+    ScriptedServer server([](ScriptedServer::Client& client) {
+        client.send(kOkHead + "Content-Length: 6000000000\r\n\r\n");
+        client.waitForEnd();
+    });
+    int asked = 0;
+    const HttpResponse response = sendWatched("http://" + server.host + "/", [&](const BodyProgress& body) {
+        if (!body.headers) return true;
+        ++asked;
+        EXPECT_EQ(body.held, 0u);
+        EXPECT_EQ(body.announced, 6000000000);
+        EXPECT_EQ(body.status, 200);
+        EXPECT_EQ(body.headers->size(), 2u);
+        return false;
+    });
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped);
+}
+
+TEST(HttpBodyProgress, ASlowOrSilentServerDoesNotKeepTheThread) {
+    ScriptedServer server([](ScriptedServer::Client& client) {
+        if (client.path == "/silent") {
+            client.waitForEnd();
+            return;
+        }
+        if (client.path == "/half-head") {
+            client.send("HTTP/1.1 200 OK\r\nX-Half");
+            client.waitForEnd();
+            return;
+        }
+        client.send(kOkHead + "Content-Length: 1000\r\n\r\nabc");
+        if (client.path == "/stalls") client.waitForEnd();
+        while (client.send("d")) std::this_thread::sleep_for(100ms);
+    });
+    for (const std::string path : {"/silent", "/half-head", "/stalls", "/drips"}) {
+        const auto start = std::chrono::steady_clock::now();
+        bool sawHead = false;
+        const HttpResponse response = sendWatched("http://" + server.host + path, [&](const BodyProgress& body) {
+            sawHead = body.headers != nullptr;
+            EXPECT_EQ(body.status, sawHead ? 200 : 0);
+            return secondsSince(start) < 0.5;
+        });
+        EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped) << path;
+        EXPECT_LT(secondsSince(start), 3) << path;
+        EXPECT_EQ(sawHead, path == "/stalls" || path == "/drips") << path;
+        EXPECT_EQ(response.statusCode(), sawHead ? 200 : 0) << path;
+    }
+}
+
+TEST(HttpBodyProgress, AServerThatTakesNoUploadDoesNotKeepTheThread) {
+    ScriptedServer server([](ScriptedServer::Client& client) { client.ignore(); }, true);
+    const auto start = std::chrono::steady_clock::now();
+    const HttpResponse response = sendWatched("http://" + server.host + "/", [&](const BodyProgress&) {
+        return secondsSince(start) < 0.5;
+    }, HttpMethod::POST, std::string(32u << 20, 'u'));
+    EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped);
+    EXPECT_LT(secondsSince(start), 3);
+}
+
+TEST(HttpBodyProgress, HalfATlsRecordDoesNotKeepTheThread) {
+    // In the handshake
+    ScriptedServer half([](ScriptedServer::Client& client) {
+        client.send(std::string("\x16\x03\x03\x40", 4));
+        client.waitForEnd();
+    }, true);
+    auto start = std::chrono::steady_clock::now();
+    HttpResponse response = sendWatched("https://" + half.host + "/", [&](const BodyProgress&) { return secondsSince(start) < 0.5; });
+    EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped);
+    EXPECT_LT(secondsSince(start), 3);
+
+    // In the body
+    EVP_PKEY* key = EVP_EC_gen("P-256");
+    X509* cert = X509_new();
+    ASSERT_TRUE(key && cert);
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+    X509_set_pubkey(cert, key);
+    X509_sign(cert, key, EVP_sha256());
+    SSL_CTX* context = SSL_CTX_new(TLS_server_method());
+    SSL_CTX_use_certificate(context, cert);
+    SSL_CTX_use_PrivateKey(context, key);
+    {
+        ScriptedServer server([&](ScriptedServer::Client& client) {
+            SSL* ssl = SSL_new(context);
+            SSL_set_fd(ssl, client.fd);
+            char request[4096];
+            if (SSL_accept(ssl) == 1 && SSL_read(ssl, request, sizeof(request)) > 0) {
+                const bool whole = std::string(request, 10).find("/whole") != std::string::npos;
+                const std::string answer = kOkHead + "Content-Length: " + (whole ? "200000\r\n\r\n" : "1000\r\n\r\n") +
+                                           std::string(whole ? 200000 : 3, 'x');
+                SSL_write(ssl, answer.data(), (int)answer.size());
+                if (!whole) client.send(std::string("\x17\x03\x03\x10\x00half", 9));
+                client.waitForEnd();
+            }
+            SSL_free(ssl);
+        }, true);
+        uint64_t held = 0;
+        start = std::chrono::steady_clock::now();
+        response = sendWatched("https://" + server.host + "/half", [&](const BodyProgress& body) {
+            held = body.held;
+            return secondsSince(start) < 0.5;
+        });
+        EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped) << response.error();
+        EXPECT_EQ(held, 3u);
+        EXPECT_LT(secondsSince(start), 3);
+
+        response = sendWatched("https://" + server.host + "/whole", [&](const BodyProgress& body) {
+            held = body.held;
+            return true;
+        });
+        EXPECT_EQ(response.error(), "");
+        EXPECT_EQ(response.body().size(), 200000u);
+        EXPECT_EQ(held, 200000u);
+        Zepra::Networking::HttpClient::closeIdleConnections();
+    }
+    SSL_CTX_free(context);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+}
+
+TEST(HttpBodyProgress, OnlyTheStoppedTransferEnds) {
+    std::atomic<int> streams{0};
+    ScriptedServer server([&](ScriptedServer::Client& client) {
+        if (client.path == "/endless") {
+            ++streams;
+            client.send(kOkHead + "\r\n");
+            while (client.send(std::string(1000, 'x'))) std::this_thread::sleep_for(1ms);
+            return;
+        }
+        client.send(kOkHead + "Content-Length: 300\r\n\r\n");
+        while (streams == 0) std::this_thread::sleep_for(1ms);
+        for (int i = 0; i < 30; ++i) {
+            client.send("0123456789");
+            std::this_thread::sleep_for(20ms);
+        }
+    });
+    HttpResponse other;
+    uint64_t otherHeld = 0;
+    std::thread thread([&] {
+        other = sendWatched("http://" + server.host + "/other", [&](const BodyProgress& body) {
+            otherHeld = body.held;
+            return true;
+        });
+    });
+    const HttpResponse stopped = sendWatched("http://" + server.host + "/endless",
+                                             [](const BodyProgress& body) { return body.held < 50000; });
+    thread.join();
+    EXPECT_EQ(stopped.errorKind(), NetErrorKind::Stopped);
+    EXPECT_EQ(other.error(), "");
+    EXPECT_EQ(other.body().size(), 300u);
+    EXPECT_EQ(otherHeld, 300u);
+}
+
+TEST(HttpBodyProgress, ARedirectKeepsTheCallback) {
+    ScriptedServer server([](ScriptedServer::Client& client) {
+        if (client.path == "/from") {
+            client.send("HTTP/1.1 302 Found\r\nLocation: /to\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone");
+            return;
+        }
+        client.send(kOkHead + "Connection: close\r\n\r\n" + std::string(100000, 'x'));
+    });
+    std::vector<int> statuses;
+    const HttpResponse response = sendWatched("http://" + server.host + "/from", [&](const BodyProgress& body) {
+        if (body.status && (statuses.empty() || statuses.back() != body.status)) statuses.push_back(body.status);
+        return body.held < 50000;
+    });
+    EXPECT_EQ(statuses, (std::vector<int>{302, 200}));
+    EXPECT_EQ(response.errorKind(), NetErrorKind::Stopped);
+    EXPECT_EQ(response.url(), "http://" + server.host + "/to");
+}
+#endif
 
 // =============================================================================
 // NetworkMonitor: recording from loader threads while the UI reads

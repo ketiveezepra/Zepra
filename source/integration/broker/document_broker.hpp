@@ -42,7 +42,8 @@ struct DocumentRequest {
     std::string referrerPolicy;   ///< the element's; empty: the default one
 };
 
-/// With an `error` there is no document: only `url`, `error` and `reason` are set
+/// With an `error` there is no document: only `url`, `error` and `reason` are set,
+/// and with `tooLarge` all but the body
 struct DocumentAnswer {
     int status = 0;
     std::string url;                         ///< after redirects, with the fragment
@@ -52,6 +53,7 @@ struct DocumentAnswer {
     std::string body;
     std::string error;    ///< for the user, in place of the document
     std::string reason;   ///< for the console of the tab, when the browser refused it
+    bool tooLarge = false;   ///< the error; a GET, so a file can be downloaded instead
 };
 
 class DocumentBroker {

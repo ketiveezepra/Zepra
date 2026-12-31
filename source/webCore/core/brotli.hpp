@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "output_growth.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,14 +22,14 @@ enum class BrotliStatus {
     Ok,
     Truncated,  ///< input ended before the stream did
     BadData,    ///< the stream breaks the format
-    TooLarge,   ///< output would pass maxOut
+    TooLarge,   ///< output would pass maxOut, or mayGrow said no
 };
 
 const char* brotliStatusName(BrotliStatus status);
 
 /// Decode a whole Brotli stream, appending to out
 BrotliStatus brotliDecode(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                          size_t maxOut = std::numeric_limits<size_t>::max());
+                          size_t maxOut = std::numeric_limits<size_t>::max(), const MayGrow& mayGrow = {});
 
 /// The RFC 7932 static dictionary, for tests
 const uint8_t* brotliDictionaryData();
