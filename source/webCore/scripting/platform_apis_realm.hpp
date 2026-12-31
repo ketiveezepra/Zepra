@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include "scripting/clone_codec.hpp"
 #include "scripting/platform_apis_hub.hpp"
 #include "scripting/script_context.hpp"
 #include "runtime/objects/value.hpp"   // whole, for the default arguments below
@@ -82,10 +83,21 @@ const char* platformApisScript();
 /// "DataCloneError" DOMException there, its message starting with `what`.
 /// The objects of `transferred` are not copied: `received` has what takes
 /// their places in the other realm, in the same order.
-ClonedMessage serializeForRealms(Zepra::Runtime::VM* vm, const Zepra::Runtime::Value& value, const std::string& what,
-                                 const std::vector<Zepra::Runtime::Object*>& transferred = {});
+/// With `limits` (those encodeForBrowser() will hold it to) it throws as soon
+/// as the value is over them, not when all of it has been copied.
+ClonedRecord serializeForRealms(Zepra::Runtime::VM* vm, const Zepra::Runtime::Value& value, const std::string& what,
+                                const std::vector<Zepra::Runtime::Object*>& transferred = {},
+                                const CloneLimits* limits = nullptr);
 /// StructuredDeserialize into `vm`'s realm; throws when a value cannot be made there
-Zepra::Runtime::Value deserializeInRealm(Zepra::Runtime::VM* vm, const ClonedMessage& message,
+Zepra::Runtime::Value deserializeInRealm(Zepra::Runtime::VM* vm, const ClonedRecord& record,
                                          const std::vector<Zepra::Runtime::Value>& received = {});
+
+/// The record as bytes, for what the browser keeps or hands on. Throws a
+/// "DataCloneError" DOMException in `vm`'s realm when it is over the limits.
+ClonedMessage encodeForBrowser(Zepra::Runtime::VM* vm, const Serialized& record, const std::string& what,
+                               const CloneLimits& limits);
+/// A value from bytes that are not trusted. Throws, also when they cannot be
+/// read ("DataCloneError").
+Zepra::Runtime::Value deserializeBytes(Zepra::Runtime::VM* vm, const ClonedMessage& bytes, const CloneLimits& limits);
 
 } // namespace Zepra::WebCore

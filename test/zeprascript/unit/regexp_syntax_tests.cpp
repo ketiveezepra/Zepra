@@ -15,6 +15,7 @@
 #include "runtime/execution/global_object.hpp"
 #include "runtime/execution/vm.hpp"
 
+#include <chrono>
 #include <string>
 
 using Zepra::Frontend::regExpSyntaxError;
@@ -43,6 +44,36 @@ void expectInvalid(const Case (&cases)[N]) {
 TEST(RegExpSyntax, Flags) {
     expectValid({{"a", ""}, {"a", "dgimsuy"}, {"a", "dgimsvy"}, {"a", "yg"}});
     expectInvalid({{"a", "gg"}, {"a", "uv"}, {"a", "x"}, {"a", "G"}, {"a", "g\\u0069"}, {"a", "\xC3\xA4"}});
+}
+
+// Names are looked up, not compared with all others: these took minutes
+TEST(RegExpSyntax, ManyNamedGroups) {
+    std::string flat, references, nested(20000, '('), across;
+    for (int i = 0; i < 200000; ++i) {
+        flat += "(?<a" + std::to_string(i) + ">)";
+        references += "\\k<a" + std::to_string(i) + ">";
+    }
+    for (int i = 0; i < 20000; ++i) nested += "(?<a" + std::to_string(i) + ">)";
+    for (int i = 0; i < 20000; ++i) nested += "|)";
+    for (int i = 0; i < 100000; ++i) across += "(?<a>)|";
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(regExpSyntaxError(flat + references, ""), "");
+    EXPECT_NE(regExpSyntaxError(flat + "(?<a0>)", ""), "");
+    EXPECT_EQ(regExpSyntaxError(nested, ""), "");
+    EXPECT_NE(regExpSyntaxError(nested + "(?<a7>)", ""), "");
+    EXPECT_EQ(regExpSyntaxError(across, ""), "");
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+}
+
+TEST(RegExpSyntax, GroupsOfOneName) {
+    for (const char* good : {"(?<a>)|(?<a>)", "(?:(?<a>)|(?<a>))|(?<a>)", "(?:(?<a>)|b)|(?:c|(?<a>))", "(?:(?<a>)|(?<b>))(?<c>)|(?<a>)(?<b>)",
+                             "(?<a>x|(?<b>))|(?<b>(?<a>))", "((?<a>)|(?<b>)|(?<a>))"}) {
+        EXPECT_EQ(regExpSyntaxError(good, ""), "") << good;
+    }
+    for (const char* bad : {"(?<a>)(?<a>)", "(?<a>(?<a>))", "(?<a>|(?<a>))", "(?:(?<a>)|b)(?<a>)", "(?:(?<a>)|(?<a>))(?<a>)",
+                            "x|(?<a>)(?:y|(?<a>))", "(?:(?<a>)|(?:b|(?<c>)))(?:d|(?<c>))", "(?<a>)(?:x|(y|(?<a>)))", "(?<a>)|(?<a>)(?<a>)"}) {
+        EXPECT_NE(regExpSyntaxError(bad, ""), "") << bad;
+    }
 }
 
 TEST(RegExpSyntax, Quantifiers) {

@@ -204,7 +204,7 @@ jobs:
           devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests
           zeprascript-unit-tests zeprascript-integration-tests neolyx_port_tests
           webcore_websocket_tests webcore_eventsource_tests webcore_webcrypto_tests
-          webcore_indexeddb_tests webcore_platform_apis_tests tab_unload_tests
+          webcore_indexeddb_tests webcore_platform_apis_tests clone_codec_tests tab_unload_tests
 
       # Leak reports are off for now: the engine's GC heap is torn down at exit only
       # in part, so every suite would fail on leaks before reaching real errors
@@ -224,7 +224,7 @@ jobs:
                    devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests zeprascript-integration-tests \
                    neolyx_port_tests \
                    webcore_websocket_tests webcore_eventsource_tests webcore_webcrypto_tests \
-                   webcore_indexeddb_tests webcore_platform_apis_tests tab_unload_tests; do
+                   webcore_indexeddb_tests webcore_platform_apis_tests clone_codec_tests tab_unload_tests; do
             echo "::group::$t"
             timeout 900 ./$t
             echo "::endgroup::"

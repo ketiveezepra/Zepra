@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -287,24 +289,19 @@ public:
         // Without u or v, \k is an ordinary escape until a group has a name
         if (unicode_ || hasNamedGroup_) {
             if (incompleteReference_) return "Invalid named reference";
-            endAlternative();  // puts every name still open on topLevelOthers_
             for (const std::string& name : references_) {
-                if (std::find(topLevelOthers_.begin(), topLevelOthers_.end(), name) == topLevelOthers_.end()) {
-                    return "Invalid named capture referenced";
-                }
+                if (named_.find(name) == named_.end()) return "Invalid named capture referenced";
             }
         }
         return nullptr;
     }
 
 private:
-    // A `(` still open. Names of groups in different alternatives may be equal:
-    // names_ holds those the current position can share a match with, and
-    // `others` those of this group's earlier alternatives.
+    // A `(` still open: where it began, and where its current alternative did
     struct Group {
         bool quantifiable;
-        size_t firstName;
-        std::vector<std::string> others;
+        size_t start;
+        size_t alternative;
     };
 
     // What a class atom is: one character, or a set (`value` is then kNone)
@@ -399,7 +396,7 @@ private:
             switch (c) {
                 case '|':
                     ++at_;
-                    endAlternative();
+                    (groups_.empty() ? alternative_ : groups_.back().alternative) = at_;
                     continue;
                 case '^':
                 case '$':
@@ -507,7 +504,7 @@ private:
     // ---- groups ----
 
     bool openGroup() {
-        ++at_;  // (
+        const size_t start = at_++;  // (
         bool quantifiable = true;
         if (!eat('?')) {
             ++groupCount_;
@@ -520,30 +517,33 @@ private:
             hasNamedGroup_ = true;
             std::string name;
             if (!eatGroupName(name)) return fail("Invalid capture group name");
-            if (std::find(names_.begin(), names_.end(), name) != names_.end()) {
-                return fail("Duplicate capture group name");
+            const auto [last, isNew] = named_.try_emplace(std::move(name), start);
+            if (!isNew) {
+                if (sharesMatch(last->second)) return fail("Duplicate capture group name");
+                last->second = start;
             }
-            names_.push_back(std::move(name));
         } else if (!eat(':') && !eatModifiers()) {
             return fail("Invalid group");
         }
-        // The group's own name takes part whichever alternative matches
-        groups_.push_back({quantifiable, names_.size(), {}});
+        // (the group's own name began outside it, so it takes part whichever
+        // alternative matches)
+        groups_.push_back({quantifiable, start + 1, start + 1});
         return true;
     }
 
-    void endAlternative() {
-        std::vector<std::string>& others = groups_.empty() ? topLevelOthers_ : groups_.back().others;
-        const size_t first = groups_.empty() ? 0 : groups_.back().firstName;
-        std::move(names_.begin() + first, names_.end(), std::back_inserter(others));
-        names_.resize(first);
+    // Whether the group that began at `position` can take part in one match
+    // with what comes here: no `|` lies between them in the innermost group
+    // that holds both. Groups of one name may be in different alternatives;
+    // the last one stands for all before it, as they were compared with it.
+    bool sharesMatch(size_t position) const {
+        const auto inner = std::upper_bound(groups_.begin(), groups_.end(), position,
+                                            [](size_t at, const Group& group) { return at < group.start; });
+        return position >= (inner == groups_.begin() ? alternative_ : std::prev(inner)->alternative);
     }
 
     // True when a quantifier may follow
     bool closeGroup() {
-        Group& group = groups_.back();
-        std::move(group.others.begin(), group.others.end(), std::back_inserter(names_));
-        const bool quantifiable = group.quantifiable;
+        const bool quantifiable = groups_.back().quantifiable;
         groups_.pop_back();
         return quantifiable;
     }
@@ -914,8 +914,8 @@ private:
     uint32_t groupCount_ = 0;
     uint32_t maxBackreference_ = 0;
     std::vector<Group> groups_;
-    std::vector<std::string> names_;
-    std::vector<std::string> topLevelOthers_;
+    size_t alternative_ = 0;               // where the current one outside all groups began
+    std::map<std::string, size_t> named_;  // where the last group of each name began
     std::vector<std::string> references_;
     const char* error_ = nullptr;
 };

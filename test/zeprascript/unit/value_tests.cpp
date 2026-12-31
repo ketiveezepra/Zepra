@@ -3,9 +3,16 @@
 // ZepraScript — value_tests.cpp — Comprehensive unit tests for NaN-boxed Value types
 
 #include <gtest/gtest.h>
+#include "builtins/collection_key.hpp"
 #include "runtime/objects/value.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <limits>
+#include <unordered_map>
+#include <vector>
 
 using namespace Zepra::Runtime;
 
@@ -349,4 +356,65 @@ TEST(ValueTests, TruthyValues) {
     EXPECT_TRUE(Value::number(-1.0).isTruthy());
     EXPECT_TRUE(Value::number(0.1).isTruthy());
     EXPECT_TRUE(Value::symbol(0).isTruthy());
+}
+
+// Other values live in the payloads of NaNs, and a page can choose a NaN's bits
+TEST(ValueTests, EveryNaNIsTheNumberNaN) {
+    for (uint64_t bits : std::initializer_list<uint64_t>{0x7FF8000000000000, 0xFFF8000000000000, 0x7FF0000000000001, 0x7FF9000000000000,
+                                                         0x7FF9000000000001, 0x7FFA000000000000, 0x7FFB000000000000, 0x7FFC000000001000,
+                                                         0xFFFC000000001000, 0x7FFD000000001000, 0x7FFE000000000001, 0x7FFF000000000000}) {
+        double number;
+        std::memcpy(&number, &bits, sizeof(number));
+        const Value v = Value::number(number);
+        EXPECT_TRUE(v.isNumber()) << std::hex << bits;
+        EXPECT_FALSE(v.isUninitialized()) << std::hex << bits;
+        EXPECT_TRUE(std::isnan(v.asNumber())) << std::hex << bits;
+    }
+    // A float's NaN widens to one of those
+    const uint32_t bits = 0x7FE00001;
+    float number;
+    std::memcpy(&number, &bits, sizeof(number));
+    EXPECT_TRUE(Value::number(number).isNumber());
+}
+
+// Keys a page could choose so that all are in one bucket
+TEST(ValueTests, CollectionKeysDoNotCollideByChoice) {
+    using Zepra::Builtins::CollectionKey;
+    using Map = std::unordered_map<CollectionKey, int, Zepra::Builtins::CollectionKeyHash>;
+    constexpr uint64_t kCount = 20000;
+    constexpr uint64_t kind = static_cast<uint64_t>(CollectionKey::Kind::Number) * 0x9E3779B97F4A7C15ull;
+    const auto fullest = [](const std::function<uint64_t(uint64_t, uint64_t)>& bitsOf) {
+        Map map;
+        map.reserve(kCount);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            CollectionKey key;
+            key.kind = CollectionKey::Kind::Number;
+            key.bits = bitsOf(i, map.bucket_count());
+            map.emplace(key, 0);
+        }
+        size_t most = 0;
+        for (size_t i = 0; i < map.bucket_count(); ++i) most = std::max(most, map.bucket_size(i));
+        return most;
+    };
+    // Multiples of the number of buckets
+    EXPECT_LT(fullest([](uint64_t i, uint64_t buckets) { return (i * buckets) ^ kind; }), 40u);
+    // The same after the mixing, undone: only the secret is in the way
+    EXPECT_LT(fullest([](uint64_t i, uint64_t buckets) {
+        uint64_t h = i * buckets;
+        h = (h ^ h >> 33) * 0x9CB4B2F8129337DBull;
+        h = (h ^ h >> 33) * 0x4F74430C22A54005ull;
+        return (h ^ h >> 33) ^ kind;
+    }), 40u);
+    // Keys alike in their low bits, for a table that takes those (libc++'s, MSVC's)
+    std::vector<bool> low(65536);
+    size_t distinct = 0;
+    for (uint64_t i = 0; i < kCount; ++i) {
+        CollectionKey key;
+        key.kind = CollectionKey::Kind::Number;
+        key.bits = i << 32;
+        const size_t at = Zepra::Builtins::CollectionKeyHash()(key) & 0xFFFF;
+        if (!low[at]) ++distinct;
+        low[at] = true;
+    }
+    EXPECT_GT(distinct, kCount / 2);
 }

@@ -41,6 +41,8 @@ namespace {
 const char* const kGlobalName = "__zepraPlatform";
 /// Channel messages that may wait for a realm whose event loop does not run
 constexpr size_t kMaxWaitingMessages = 4096;
+/// ... and the bytes they may have together: two of the largest
+constexpr size_t kMaxWaitingBytes = 2 * kChannelMessageLimits.maxBytes;
 
 Value str(const std::string& text) { return Value::string(new String(text)); }
 
@@ -174,13 +176,17 @@ public:
 
     // PlatformClient: other realms' script may be running, so these only queue
     void channelMessage(uint64_t channel, const ClonedMessage& message, const std::string& origin) override {
-        size_t waiting = 0;
-        for (const Pending& item : queue_) waiting += item.kind == Pending::Kind::Message ? 1 : 0;
+        size_t waiting = 0, bytes = message ? message->size() : 0;
+        for (const Pending& item : queue_) {
+            waiting += item.kind == Pending::Kind::Message ? 1 : 0;
+            bytes += item.message ? item.message->size() : 0;
+        }
         if (waiting >= kMaxWaitingMessages) return;
         Pending item;
         item.kind = Pending::Kind::Message;
         item.id = channel;
-        item.message = message;
+        // One that is too much is let go, and arrives as a messageerror event
+        if (bytes <= kMaxWaitingBytes) item.message = message;
         item.origin = origin;
         enqueue(std::move(item));
     }
@@ -275,9 +281,11 @@ void PlatformRealm::install() {
         return Value::undefined();
     });
     method("channelPost", 2, [hub](PlatformRealm& r, const std::vector<Value>& args) {
-        ClonedMessage message = serializeForRealms(r.vm_, args.size() > 1 ? args[1] : Value::undefined(),
-                                                   "Failed to execute 'postMessage' on 'BroadcastChannel': ");
-        hub->postToChannel(r.client_, argId(args, 0), message, r.origin());
+        const char* what = "Failed to execute 'postMessage' on 'BroadcastChannel': ";
+        const ClonedRecord record = serializeForRealms(r.vm_, args.size() > 1 ? args[1] : Value::undefined(), what,
+                                                       {}, &kChannelMessageLimits);
+        hub->postToChannel(r.client_, argId(args, 0), encodeForBrowser(r.vm_, *record, what, kChannelMessageLimits),
+                           r.origin());
         return Value::undefined();
     });
 
@@ -309,7 +317,7 @@ void PlatformRealm::install() {
         if (MessagingRealm* messaging = MessagingRealm::of(r.vm_); messaging && args.size() > 1 && args[1].isObject()) {
             return messaging->clone(args[0], args[1], what);
         }
-        ClonedMessage record = serializeForRealms(r.vm_, args.empty() ? Value::undefined() : args[0], what);
+        const ClonedRecord record = serializeForRealms(r.vm_, args.empty() ? Value::undefined() : args[0], what);
         return deserializeInRealm(r.vm_, record);
     });
 
@@ -487,10 +495,10 @@ void PlatformRealm::deliver(const Pending& item) {
     std::vector<Value> args;
     switch (item.kind) {
         case Pending::Kind::Message: {
-            // A value this realm cannot make arrives as a messageerror event
+            // Bytes that are no value, and a value this realm cannot make, arrive as a messageerror event
             Value data = Value::null();
             Value thrown;
-            const bool ok = catchAsValue(vm_, [&] { data = deserializeInRealm(vm_, item.message); }, thrown);
+            const bool ok = catchAsValue(vm_, [&] { data = deserializeBytes(vm_, item.message, kChannelMessageLimits); }, thrown);
             args = {str("message"), Value::number(static_cast<double>(item.id)), ok ? data : Value::null(),
                     str(item.origin), Value::boolean(ok)};
             break;

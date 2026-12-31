@@ -116,9 +116,9 @@ using NavigationHandler = std::function<void(const NavigationRequest& request)>;
 /// An entry of the session history, as the browser keeps it
 struct HistoryRecord {
     std::string url;
-    /// history.state, serialized: it may be read again in another realm, once
-    /// this one is gone (ClonedMessage). Null: the state is null.
-    std::shared_ptr<const void> state;
+    /// history.state as bytes (clone_codec.hpp): it may be read again in
+    /// another realm, once this one is gone. Null: the state is null.
+    std::shared_ptr<const std::string> state;
     bool manualScroll = false;   ///< history.scrollRestoration is "manual"
 };
 /**
@@ -1005,7 +1005,7 @@ private:
     /// A new entry after the current one (those ahead of it go), or the
     /// current one replaced
     void commitHistoryEntry(const std::string& url, const Zepra::Runtime::Value& state,
-                            const std::shared_ptr<const void>& serialized, bool push);
+                            const std::shared_ptr<const std::string>& serialized, bool push);
     HistoryHost historyHost_;
     bool manualScroll_ = false;       ///< history.scrollRestoration
     bool completelyLoaded_ = false;

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <random>
 #include <string>
 
 namespace Zepra::Builtins {
@@ -58,11 +59,22 @@ struct CollectionKey {
     }
 };
 
+/**
+ * Numbers are mixed with a secret of the process: from the plain bits a page
+ * could choose keys that all land in one bucket, and make the insertions of a
+ * message's receiver quadratic. (Order of iteration does not depend on it.)
+ */
 struct CollectionKeyHash {
     size_t operator()(const CollectionKey& key) const {
-        size_t h = std::hash<uint64_t>()(key.bits) ^ (static_cast<size_t>(key.kind) * 0x9E3779B97F4A7C15ull);
-        if (!key.text.empty()) h ^= std::hash<std::string>()(key.text) + 0x9E3779B9 + (h << 6) + (h >> 2);
-        return h;
+        static const uint64_t secret = [] {
+            std::random_device random;
+            return static_cast<uint64_t>(random()) << 32 | random();
+        }();
+        uint64_t h = key.bits ^ secret ^ static_cast<uint64_t>(key.kind) * 0x9E3779B97F4A7C15ull;
+        if (!key.text.empty()) h ^= std::hash<std::string>()(key.text);
+        h = (h ^ h >> 33) * 0xFF51AFD7ED558CCDull;   // MurmurHash3's finalizer
+        h = (h ^ h >> 33) * 0xC4CEB9FE1A85EC53ull;
+        return static_cast<size_t>(h ^ h >> 33);
     }
 };
 

@@ -73,6 +73,8 @@ public:
     static Value boolean(bool b) { 
         return Value(QNAN_MASK | (b ? TAG_TRUE : TAG_FALSE)); 
     }
+    /// Every NaN becomes the one NaN: a page can choose a NaN's bits (typed
+    /// arrays, a WebGL uniform), and the others stand for pointers here
     static Value number(double n);
     static Value object(Object* obj);
     static Value string(String* str);
@@ -170,6 +172,7 @@ inline bool isNaN(double d) {
 }
 
 inline Value Value::number(double n) {
+    if (n != n) return Value(QNAN_MASK);
     Value v;
     v.number_ = n;
     return v;
