@@ -41,14 +41,17 @@ class Site(http.server.ThreadingHTTPServer):
     def url(self, path):
         return f"http://127.0.0.1:{self.server_address[1]}{path}"
 
-    def wait(self, path, seconds):
-        """The query of the first request for `path`, or None if none came in time."""
+    def wait(self, path, seconds, run):
+        """The query of the first request for `path`, or None if none came before the time or the browser ended."""
         end = time.monotonic() + seconds
         while time.monotonic() < end:
+            over = run.process.poll() is not None
             for asked in list(self.asked):
                 parts = urllib.parse.urlsplit(asked)
                 if parts.path == path:
                     return dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+            if over:
+                return None
             time.sleep(0.2)
         return None
 
@@ -330,9 +333,11 @@ class Checks:
         """HTML, CSS and JavaScript from a web server, on the screen."""
         run = Run(self.options, "page", self.site.url("/index.html"))
         try:
-            script = self.site.wait("/told/script", 45)
+            script = self.site.wait("/told/script", 45, run)
             self.expect("page: its script runs", script == {"heading": "Start check"}, "" if script else run.ended() or "no word from it")
-            if self.shown(run) or not run.ended():
+            if run.ended():
+                self.expect("page: starts", False, run.ended())
+            elif self.shown(run) or not run.ended():
                 green = share_of_colour(run.bmp, (0, 200, 83)) if run.bmp.exists() else 0
                 self.expect("page: its colour fills the page", green >= 0.4, f"{green:.0%} of the window")
                 self.finish(run)
@@ -343,11 +348,11 @@ class Checks:
         """Many things on one page, for a person to look at; and what the page's script finds."""
         run = Run(self.options, "features", self.site.url("/features.html"), capture_ms=15000)
         try:
-            found = self.site.wait("/told/features", 60)
+            found = self.site.wait("/told/features", 60, run)
             if self.expect("features: the page's script finishes", found is not None, "" if found else run.ended()):
                 for name, value in found.items():
                     self.note(f"features: {name}", "info", value)
-            if self.shown(run):
+            if not run.ended() and self.shown(run):
                 self.finish(run)
         finally:
             run.stop()
@@ -356,16 +361,16 @@ class Checks:
         """A click on the page, and an address typed in the address bar."""
         run = Run(self.options, "input", self.site.url("/click.html"), capture_ms=25000)
         try:
-            if self.site.wait("/told/click-ready", 45) is None:
+            if self.site.wait("/told/click-ready", 45, run) is None:
                 self.expect("input: the page opens", False, run.ended())
                 return
             time.sleep(3)
             try:
                 keyboard = Keyboard(run.process.pid)
                 keyboard.click_middle()
-                self.expect("input: a click reaches the page", self.site.wait("/told/clicked", 10) is not None)
+                self.expect("input: a click reaches the page", self.site.wait("/told/clicked", 10, run) is not None)
                 keyboard.go_to(self.site.url("/typed.html"))
-                self.expect("input: an address can be typed and opened", self.site.wait("/told/typed", 15) is not None)
+                self.expect("input: an address can be typed and opened", self.site.wait("/told/typed", 15, run) is not None)
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 self.note("input: mouse and keyboard", "skip", f"this machine does not allow it: {error}"[:300])
             run.picture()

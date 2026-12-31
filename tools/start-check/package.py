@@ -36,16 +36,50 @@ def copy_data(resources: Path, legal: Path):
             shutil.copy2(ROOT / name, legal)
 
 
+def dlls_named_in(file: Path):
+    """The DLLs in the import table of a 64-bit program or DLL."""
+    data = file.read_bytes()
+    number = lambda at, size=4: int.from_bytes(data[at:at + size], "little")
+    pe = number(60)
+    options = pe + 24
+    first = options + number(pe + 20, 2)
+    sections = [[number(first + 40 * i + k) for k in (8, 12, 16, 20)] for i in range(number(pe + 6, 2))]
+
+    def place(address):
+        return next(raw + address - start for size, start, raw_size, raw in sections if start <= address < start + max(size, raw_size))
+
+    names, table = [], number(options + 120)
+    entry = place(table) if table else 0
+    while entry and number(entry + 12):
+        text = place(number(entry + 12))
+        names.append(data[text:data.index(0, text)].decode("ascii"))
+        entry += 20
+    return names
+
+
 def windows(build: Path, out: Path):
     app = out / "ZepraBrowser"
     app.mkdir(parents=True)
-    # The build puts the DLLs it needs beside the program (CMakeLists.txt): whether
-    # that list is complete is one of the things the start check finds out
     shutil.copy2(build / "bin" / "zepra_browser.exe", app)
-    for dll in (build / "bin").glob("*.dll"):
-        shutil.copy2(dll, app)
+    # What the program names, and what those DLLs name in turn. The list in CMakeLists.txt
+    # has file names with versions in them, which MSYS2's updates leave behind
+    toolchain = Path(os.environ.get("ZEPRA_DLL_DIR", r"C:\msys64\ucrt64\bin"))
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    todo, copied, beside = [app / "zepra_browser.exe"], [], {p.name.lower() for p in (build / "bin").glob("*.dll")}
+    while todo:
+        for name in dlls_named_in(todo.pop()):
+            if (app / name).exists() or name.lower().startswith("api-ms-win-"):
+                continue
+            if (toolchain / name).is_file() and not name.lower() == "opengl32.dll":
+                shutil.copy2(toolchain / name, app)
+                copied.append(name)
+                todo.append(app / name)
+            elif not (system / name).is_file():
+                raise SystemExit(f"error: {name} is needed and was not found")
     copy_data(app / "resources", app / "legal")
-    print("DLLs:", ", ".join(sorted(p.name for p in app.glob("*.dll"))))
+    print("DLLs:", ", ".join(sorted(copied)))
+    if missed := sorted(n for n in copied if n.lower() not in beside):
+        print("::warning::The build does not put these DLLs beside the program (CMakeLists.txt):", ", ".join(missed))
     shutil.make_archive(str(out / "ZepraBrowser-test-win64"), "zip", out, "ZepraBrowser")
 
 
