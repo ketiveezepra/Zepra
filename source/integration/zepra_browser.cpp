@@ -86,7 +86,7 @@
 #include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/main_thread_wake.hpp"
-#include "scripting/eventsource_stream.hpp"
+#include "scripting/eventsource_bindings.hpp"
 #include "scripting/websocket_bindings.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/media_bindings.hpp"
@@ -133,8 +133,10 @@
 #include "security_policy.hpp"
 #include "frame_policy.hpp"
 #include "broker/cookie_broker.hpp"
+#include "broker/document_broker.hpp"
 #include "broker/frame_registry.hpp"
 #include "broker/net_broker.hpp"
+#include "broker/stream_broker.hpp"
 #include "joint_history.hpp"
 #include "scripting/frame_host.hpp"
 #include "hsts_store.hpp"
@@ -351,7 +353,8 @@ static Theme g_theme;
 // monitors live in this registry behind a mutex rather than in the Tab
 // (g_tabs reallocates), and a thread holds a shared_ptr while it records.
 static std::mutex g_tabMonitorsMutex;
-static std::unordered_map<int, std::shared_ptr<zepra::NetworkMonitor>> g_tabMonitors;
+// (never destroyed: such a thread may still be there while the browser exits)
+static auto& g_tabMonitors = *new std::unordered_map<int, std::shared_ptr<zepra::NetworkMonitor>>();
 
 static std::shared_ptr<zepra::NetworkMonitor> monitorForTab(int tabId) {
     std::lock_guard<std::mutex> lock(g_tabMonitorsMutex);
@@ -505,8 +508,10 @@ static ZepraBrowser::UserData::Settings g_settings;
 
 // The rules of the Zepra packs that are on (packs_ui.hpp publishes them).
 // Network threads read them, so they are replaced whole, never changed.
+// (never destroyed: request and stream threads ask while the browser exits)
 static std::mutex g_packRulesMutex;
-static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> g_packRules = std::make_shared<ZepraBrowser::Packs::RuleSet>();
+static auto& g_packRules =
+    *new std::shared_ptr<const ZepraBrowser::Packs::RuleSet>(std::make_shared<ZepraBrowser::Packs::RuleSet>());
 static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> packRules() {
     std::lock_guard<std::mutex> lock(g_packRulesMutex);
     return g_packRules;
@@ -906,18 +911,13 @@ struct HttpRequestOptions {
     std::string initiator;   // the page that asks: decides which cookies go with it
     std::string pageUrl;     // the URL of the page the load rules go by (its origin may be opaque); empty: the initiator, else tabId's
     bool useCookies = true;  // false: a cross-origin fetch() without credentials:'include'
-    bool frame = false;      // a Document for a frame: the page that asks may be refused it
-    std::string referrerPolicy;   // a frame's; empty: strict-origin-when-cross-origin
+    bool frame = false;      // a Document for a frame (the document broker's)
     // What the broker settled already (page_broker.hpp)
     std::string cookieInitiator;     // the site for cookies; empty: from `initiator` and the pages around tabId
     std::optional<std::string> cachePartition;   // the part of the HTTP cache to use, "" for none of it
     bool headersComplete = false;    // Origin and Referer are among `headers`, or not to be sent
     bool followRedirects = true;     // false: the answer that redirects is the answer
     bool dropStored = false;         // a POST was redirected here: what is stored for the URL is out of date
-    bool insideSecurePage = false;   // the page that asks, or one around it, came over https
-    /// The caller's rule for each redirect (fetch/XHR: CORS), after the
-    /// browser's own (scheme gate, mixed content); false stops it
-    std::function<bool(Zepra::Networking::RedirectHop&)> onRedirect;
 };
 
 /// Whose request it is, as NXNet's cookie jar takes it: there an empty
@@ -1015,7 +1015,8 @@ private:
     std::unordered_map<uint64_t, InFlight> inFlight_;
     uint64_t nextHandle_ = 1;
 };
-static TabNetworkRecorder g_tabNetworkRecorder;
+// (never destroyed: the threads of requests and streams may use it while the browser exits)
+static TabNetworkRecorder& g_tabNetworkRecorder = *new TabNetworkRecorder();
 
 static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& method) {
     using M = Zepra::Networking::HttpMethod;
@@ -1115,39 +1116,11 @@ static ZepraBrowser::Security::RequestKind securityKind(Zepra::WebCore::Resource
     }
 }
 
-// The Referer of a request to `url` from the page `initiator` (Referrer
-// Policy §8.3); an empty or unknown policy is the default one
-static std::string referrerUnder(const std::string& policy, const std::string& initiator, const std::string& url) {
-    namespace Sec = ZepraBrowser::Security;
-    if (policy == "no-referrer" || !Sec::isHttpScheme(initiator)) return {};
-    const bool same = Sec::sameOrigin(initiator, url);
-    const bool downgrade = Sec::schemeOf(initiator) == "https" && Sec::schemeOf(url) != "https";
-    const std::string whole = Sec::withoutUserinfo(Sec::withoutFragment(initiator));
-    const std::string origin = Sec::originOf(initiator).serialize() + "/";
-    if (policy == "unsafe-url") return whole;
-    if (policy == "origin") return origin;
-    if (policy == "origin-when-cross-origin") return same ? whole : origin;
-    if (policy == "same-origin") return same ? whole : std::string();
-    if (policy == "strict-origin") return downgrade ? std::string() : origin;
-    if (policy == "no-referrer-when-downgrade") return downgrade ? std::string() : whole;
-    return Sec::referrerFor(initiator, url);
-}
-
-// The Referer a frame's referrerpolicy attribute asks for, in place of the
-// one the default policy gave
-static void applyReferrerPolicy(ZepraBrowser::Security::HeaderList& headers, const std::string& policy,
-                                const std::string& initiator, const std::string& url) {
-    if (policy.empty() || policy == "strict-origin-when-cross-origin") return;
-    std::erase_if(headers, [](const auto& header) { return strcasecmp(header.first.c_str(), "Referer") == 0; });
-    const std::string referrer = referrerUnder(policy, initiator, url);
-    if (!referrer.empty()) headers.emplace_back("Referer", referrer);
-}
-
 // document.referrer of the page an answer is: the Referer it was asked for
-// with, as the policy leaves it for the URL a redirect ended at
-static std::string documentReferrer(const HttpResponse& response, const std::string& policy = {}) {
+// with, as the default policy leaves it for the URL a redirect ended at
+static std::string documentReferrer(const HttpResponse& response) {
     if (response.referrer.empty() || response.finalUrl.empty()) return response.referrer;
-    return referrerUnder(policy, response.referrer, response.finalUrl);
+    return ZepraBrowser::Security::referrerFor(response.referrer, response.finalUrl);
 }
 
 /// The file: URL of the file that the path leads to once every symbolic link
@@ -1200,7 +1173,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
             if (!Sec::pageMayLoad(pageUrl, url, requestKind)) {
                 blockedReason = "Not allowed to load local resource: " + url;
             } else {
-                switch (Sec::mixedContentCheck(options.insideSecurePage ? "https:" : pageUrl, url, requestKind)) {
+                switch (Sec::mixedContentCheck(pageUrl, url, requestKind)) {
                     case Sec::MixedContent::Block:
                         blockedReason = "Mixed content: the secure page asked for an insecure resource, " + url;
                         Sec::noteMixedContent(pageTab);
@@ -1350,7 +1323,6 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         Sec::applyInitiatorHeaders(headers, options.method,
                                    topLevel || !options.initiator.empty() ? options.initiator : pageUrl, url, requestKind);
     }
-    if (options.frame) applyReferrerPolicy(headers, options.referrerPolicy, options.initiator, url);
     if (options.kind == Zepra::WebCore::ResourceKind::Document) {
         for (const auto& [name, value] : headers) if (strcasecmp(name.c_str(), "Referer") == 0) response.referrer = value;
     }
@@ -1370,12 +1342,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     std::string partition;
     if (options.cachePartition) partition = *options.cachePartition;
     else if (topLevel) partition = ZepraBrowser::Broker::documentCachePartition(url);
-    else if (options.frame) {   // (not for one with another site around it)
-        if (cookiesFor.empty() || Zepra::Networking::isSameSite(cookiesFor, url))
-            partition = ZepraBrowser::Broker::documentCachePartition(url);
-    } else if (cookiesFor != Sec::kOpaqueInitiator) {
-        partition = ZepraBrowser::Broker::documentCachePartition(cookiesFor);
-    }
+    else if (cookiesFor != Sec::kOpaqueInitiator) partition = ZepraBrowser::Broker::documentCachePartition(cookiesFor);
     const auto cacheKey = [&partition](const std::string& of) { return HC::cacheKey(partition, of); };
     const bool cacheable = httpUrl && !partition.empty() && options.method == "GET" && options.body.empty() && options.useCookies &&
                            options.kind != Zepra::WebCore::ResourceKind::Media &&
@@ -1421,15 +1388,14 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         config.maxRedirects = 10;
         // Each hop is a new request of the page's: the scheme gate and the
         // mixed-content rule apply to where it goes, not only to the first URL
-        config.onRedirect = [pageUrl, requestKind, pageTab, logNet, insideSecurePage = options.insideSecurePage,
-                             callerRule = options.onRedirect](Zepra::Networking::RedirectHop& hop) {
+        config.onRedirect = [pageUrl, requestKind, pageTab, logNet](Zepra::Networking::RedirectHop& hop) {
             if (!pageUrl.empty()) {
                 if (!Sec::pageMayLoad(pageUrl, hop.toUrl, requestKind)) {
                     hop.blockReason = "Not allowed to load local resource: " + hop.toUrl;
                     std::cerr << "[Security] blocked a redirect to " << hop.toUrl << std::endl;
                     return false;
                 }
-                switch (Sec::mixedContentCheck(insideSecurePage ? "https:" : pageUrl, hop.toUrl, requestKind)) {
+                switch (Sec::mixedContentCheck(pageUrl, hop.toUrl, requestKind)) {
                     case Sec::MixedContent::Block:
                         hop.blockReason = "Mixed content: the secure page's request was redirected to an insecure "
                                           "resource, " + hop.toUrl;
@@ -1450,7 +1416,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
                 }
             }
             if (logNet) std::cout << "[Browser] " << hop.status << " -> " << hop.toUrl << std::endl;
-            return !callerRule || callerRule(hop);
+            return true;
         };
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
@@ -1589,6 +1555,13 @@ static ZepraBrowser::FetchPool& fetchPool() {
 // long-polling requests of open pages never hold a navigation back
 static ZepraBrowser::FetchPool& navigationPool() {
     static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(4, 4);
+    return *pool;
+}
+
+// The documents of frames: a page with slow ones, or ones that are redirected
+// again and again, must not keep any tab from going elsewhere
+static ZepraBrowser::FetchPool& framePool() {
+    static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(8, 4);
     return *pool;
 }
 
@@ -3116,41 +3089,9 @@ static void startPageScripts(int pageId, PageLoad& load) {
         [token] { return cookieBroker().readForScript(token); },
         [token](const std::string& cookie) { cookieBroker().writeFromScript(token, cookie); });
 
-    // EventSource and WebSocket have connections and threads of their own
-    // (scripting/eventsource_stream.cpp, websocket_bindings.cpp). Where they
-    // may go and with which cookies is asked here, by the document's token.
-    // An http: stream or ws: socket of an https: page is mixed content, as for fetch().
-    const auto mayConnect = [token](const std::string&, const std::string& url) {
-        namespace Sec = ZepraBrowser::Security;
-        const std::optional<Broker::FrameRecord> record = frameRegistry().lookup(token);
-        return record && Sec::pageMayLoad(record->rulesUrl(), url, Sec::RequestKind::Fetch) &&
-               record->mixedContent(url, Sec::RequestKind::Fetch) == Sec::MixedContent::Allow;
-    };
-    {
-        Zepra::WebCore::EventStreamPolicy streams;
-        streams.mayLoad = mayConnect;
-        streams.cookiesFor = [token](const std::string& url, const std::string& credentials) {
-            return cookieBroker().headerForHandshake(token, url, credentials);
-        };
-        streams.storeCookies = [token](const std::string& url, const std::string& credentials,
-                                       const std::vector<std::string>& setCookies) {
-            cookieBroker().storeFromHandshake(token, url, credentials, setCookies);
-        };
-        streams.userAgent = Zepra::Networking::kUserAgent;
-        Zepra::WebCore::setEventStreamHandler(*g_scriptContext, Zepra::WebCore::networkEventStreamHandler(std::move(streams)));
-    }
-    {
-        Zepra::WebCore::WebSocketPolicy sockets;
-        sockets.mayConnect = mayConnect;
-        sockets.cookiesFor = [token](const std::string& url, const std::string&) {
-            return cookieBroker().headerForHandshake(token, url, "include");
-        };
-        sockets.storeCookies = [token](const std::string& url, const std::string&,
-                                       const std::vector<std::string>& setCookies) {
-            cookieBroker().storeFromHandshake(token, url, "include", setCookies);
-        };
-        Zepra::WebCore::setWebSocketPolicy(*g_scriptContext, std::move(sockets));
-    }
+    // EventSource and WebSocket, the page's and its workers'
+    Zepra::WebCore::setEventStreamHost(*g_scriptContext, streamBroker().streamsOf(token));
+    Zepra::WebCore::setWebSocketHost(*g_scriptContext, streamBroker().socketsOf(token));
 
     // Form submissions no listener canceled navigate this tab (or open a new
     // one for target=_blank) once the script task that made them is over

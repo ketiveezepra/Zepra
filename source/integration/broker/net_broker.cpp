@@ -7,13 +7,10 @@
 
 #include "broker/net_broker.hpp"
 
+#include "broker/request_rules.hpp"
 #include "broker/response_filter.hpp"
 
-#include "idn.hpp"
-#include "site.hpp"
-
 #include <algorithm>
-#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -27,56 +24,10 @@ namespace {
 namespace Sec = ZepraBrowser::Security;
 using Sec::HeaderList;
 using Sec::RequestKind;
-
-constexpr int kMaxRedirects = 20;   // Fetch, HTTP-redirect fetch
+using namespace Rules;
 
 /// What a page is told when its request failed after another server had a say
 constexpr const char* kNoResponse = "No response";
-
-std::string lower(std::string text) {
-    for (char& c : text) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return text;
-}
-
-/// RFC 9110 5.6.2: a method or header name
-bool isToken(const std::string& text) {
-    return !text.empty() && text.find_first_not_of("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                                   "abcdefghijklmnopqrstuvwxyz") == std::string::npos;
-}
-
-/// Every name a token, and no value that could end its line
-bool headersAreWellFormed(const HeaderList& headers) {
-    return std::all_of(headers.begin(), headers.end(), [](const auto& header) {
-        return isToken(header.first) && header.second.find_first_of(std::string("\r\n\0", 3)) == std::string::npos;
-    });
-}
-
-/// Every value the header has that says something, each once
-std::set<std::string> headerValues(const HeaderList& headers, const std::string& lowerName) {
-    std::set<std::string> values;
-    for (const auto& [name, value] : headers) {
-        if (!value.empty() && lower(name) == lowerName) values.insert(value);
-    }
-    return values;
-}
-
-/// The last Content-Type that says something: the one the browser goes by
-std::string contentType(const HeaderList& headers) {
-    std::string type;
-    for (const auto& [name, value] : headers) {
-        if (!value.empty() && lower(name) == "content-type") type = value;
-    }
-    return type;
-}
-
-void dropHeaders(HeaderList& headers, std::initializer_list<const char*> lowerNames) {
-    std::erase_if(headers, [&](const auto& header) {
-        const std::string name = lower(header.first);
-        return std::any_of(lowerNames.begin(), lowerNames.end(), [&](const char* n) { return name == n; });
-    });
-}
 
 /// Fetch, "normalize a method"; "" for one a page may not use
 std::string normalizedMethod(const std::string& method) {
@@ -103,12 +54,16 @@ std::optional<RequestKind> kindOf(const std::string& destination) {
     return std::nullopt;
 }
 
+/// Whether the answer is an event stream (HTML, "Server-sent events")
+bool isEventStream(const HeaderList& headers) {
+    std::string type = lower(contentType(headers));
+    type.resize(std::min(type.size(), type.find(';')));
+    const size_t first = type.find_first_not_of(" \t"), last = type.find_last_not_of(" \t");
+    return first != std::string::npos && type.substr(first, last - first + 1) == "text/event-stream";
+}
+
 /// Answers that go to script itself rather than to an element
 bool isForScript(RequestKind kind) { return kind == RequestKind::Fetch || kind == RequestKind::Xhr; }
-
-bool isRedirect(int status) {
-    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
-}
 
 /// Whether a file: URL names a file on this computer, and in the one way the
 /// file system reads it too ("file:////host/x" is another computer's on Windows)
@@ -194,19 +149,6 @@ std::string localFile(const FrameRecord& record, const std::string& url, Request
     return !runs(kind) || isInFolder(record.localFolder, url) ? Sec::withoutFragment(url) : std::string();
 }
 
-/// The one form of a URL that is judged and then sent
-std::string settledUrl(const std::string& resolved) {
-    return Sec::withoutUserinfo(Sec::withoutFragment(Zepra::Networking::Idn::asciiUrl(resolved)));
-}
-
-/// Whether the answer came from where the request went: the same host, over
-/// https at most where http was asked for (HSTS)
-bool answeredBy(const std::string& asked, const std::string& answered) {
-    return Sec::sameOrigin(asked, answered) ||
-           (Sec::schemeOf(asked) == "http" && Sec::schemeOf(answered) == "https" && hostIsUnambiguous(answered) &&
-            Zepra::Networking::hostOfUrl(asked) == Zepra::Networking::hostOfUrl(answered));
-}
-
 } // namespace
 
 NetBroker::NetBroker(const FrameRegistry& frames, Transport transport)
@@ -248,7 +190,7 @@ PageResponse NetBroker::fetch(FrameToken token, const PageRequest& asked, std::s
     if (const std::optional<FrameRecord> record = frames_.lookup(token); !record) {
         response.error = why = "The document that asked is not there";
     } else {
-        response = perform(*record, asked, why);
+        response = perform(*record, asked, transport_, false, why);
         if (!frames_.lookup(token)) {
             response = {};
             response.error = why = "The document that asked is gone";
@@ -259,7 +201,43 @@ PageResponse NetBroker::fetch(FrameToken token, const PageRequest& asked, std::s
     return response;
 }
 
-PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& asked, std::string& reason) const {
+StreamAnswer NetBroker::openEventStream(FrameToken token, const std::string& url, bool withCredentials,
+                                        const std::string& lastEventId, const Transport& transport,
+                                        std::string* reason) const {
+    PageRequest request;
+    request.url = url;
+    // (no cache may answer it, nor keep the answer)
+    request.headers = {{"Accept", "text/event-stream"}, {"Cache-Control", "no-cache"}};
+    if (!lastEventId.empty()) request.headers.emplace_back("Last-Event-ID", lastEventId);
+    request.credentials = withCredentials ? "include" : "same-origin";
+
+    std::string why;
+    StreamAnswer answer;
+    if (const std::optional<FrameRecord> record = frames_.lookup(token); !record) {
+        why = "The document that asked is not there";
+    } else {
+        const PageResponse head = perform(*record, request, transport, true, why);
+        if (!frames_.lookup(token)) {
+            why = "The document that asked is gone";
+        } else if (head.error.empty()) {
+            // Only of an answer that the page may have does it learn that it is none
+            if (head.status == 200 && isEventStream(head.headers)) {
+                answer.outcome = StreamAnswer::Outcome::Open;
+                answer.origin = Sec::originOf(head.url).serialize();
+            } else {
+                answer.outcome = StreamAnswer::Outcome::NoStream;
+                why = "The answer is no event stream: " + head.url + " status " + std::to_string(head.status) + ", type \"" +
+                      contentType(head.headers) + "\"";
+            }
+        }
+    }
+    if (!why.empty()) std::cerr << "[Security] " + why + "\n";
+    if (reason) *reason = std::move(why);
+    return answer;
+}
+
+PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& asked, const Transport& transport,
+                                bool eventStream, std::string& reason) const {
     // `why` is for the page, as long as nothing but its own server has had a
     // say in it; `detail` only for the browser
     bool othersAnswered = false;
@@ -290,8 +268,7 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
     const bool include = request.credentials == "include";
     const std::string rulesUrl = record.rulesUrl();
     const std::string initiator = record.initiatorUrl();
-    // (a browser page's origin means nothing to a server)
-    const std::string ownOrigin = record.kind == Requester::Site ? record.origin.serialize() : std::string("null");
+    const std::string ownOrigin = record.requestOrigin();
 
     std::string url = Sec::resolveUrl(rulesUrl, request.url);
     if (url.empty()) return refused("Invalid URL");
@@ -300,18 +277,15 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
     // Once the request has gone to another origin its answer is judged as
     // another origin's, also when a redirect leads back (Fetch, response tainting)
     bool crossed = false;
-    // It has been redirected from one other origin to a second: the first may
-    // not make the page speak to the second, so it speaks as "null"
-    bool originTainted = false;
-    // What the cache has for the next URL is from before what the page just changed
-    bool dropStored = false;
+    RedirectState state;
 
-    for (int hop = 0;; ++hop) {
+    while (true) {
         // ---- May the document load this at all? ----
         const std::string scheme = Sec::schemeOf(url);
         if (!Sec::pageMayLoad(rulesUrl, url, *kind)) return refused("Not allowed to load this URL", url);
         const bool local = scheme == "data" || scheme == "file";
-        if (local && hop > 0) return refused("The request was redirected to a URL it may not load", url);
+        if (local && eventStream) return refused("Not a URL that can be streamed", url);
+        if (local && state.count > 0) return refused("The request was redirected to a URL it may not load", url);
         if (scheme == "file") {
             const std::string file = localFile(record, url, *kind, noCors);
             if (file.empty()) return refused("Not allowed to load local resource", url);
@@ -335,7 +309,7 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
             crossed = crossed || crossOrigin;
             if (crossOrigin && request.mode == "same-origin")
                 return refused("Mode 'same-origin' does not allow another origin", url);
-            if (hop > 0 && userinfo && crossed && !noCors) return refused("Redirected to a URL with credentials", url);
+            if (state.count > 0 && userinfo && crossed && !noCors) return refused("Redirected to a URL with credentials", url);
         }
 
         TransportRequest send;
@@ -347,11 +321,12 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
         send.initiator = initiator;
         send.cookieInitiator = record.cookieInitiator;
         send.cachePartition = record.cachePartition();
-        send.dropStored = dropStored;
-        const std::string requestOrigin = originTainted ? std::string("null") : ownOrigin;
+        send.dropStored = state.dropStored;
+        const std::string requestOrigin = state.originTainted ? std::string("null") : ownOrigin;
         if (!local) {
             // ---- Another origin is asked first for what a form could not send ----
-            if (crossed && !Sec::isSimpleCorsRequest(request.method, request.headers)) {
+            // (an event stream's own headers need no permission: Fetch, "unsafe-request flag")
+            if (crossed && !eventStream && !Sec::isSimpleCorsRequest(request.method, request.headers)) {
                 if (noCors) return refused("Mode 'no-cors' allows only simple requests");
                 othersAnswered = true;
                 if (!preflightPasses(record, request, url, requestOrigin, include))
@@ -361,13 +336,16 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
             send.body = request.body;
             // Origin: with every CORS request, and with a no-cors one only if it may change something
             const bool reads = request.method == "GET" || request.method == "HEAD";
-            if (noCors ? originTainted && !reads : crossed) send.headers.emplace_back("Origin", requestOrigin);
+            if (noCors ? state.originTainted && !reads : crossed) send.headers.emplace_back("Origin", requestOrigin);
             Sec::applyInitiatorHeaders(send.headers, request.method, initiator, url, *kind);
+            // A stream says nothing of the page: the page's own Referrer-Policy is
+            // not known here, and may forbid it
+            if (eventStream) dropHeaders(send.headers, {"referer"});
             send.sendCookies = include || (request.credentials == "same-origin" && !crossed);
         }
 
-        TransportResponse answer = transport_(send);
-        othersAnswered = othersAnswered || crossed || hop > 0;
+        TransportResponse answer = transport(send);
+        othersAnswered = othersAnswered || crossed || state.count > 0;
 
         if (!answer.error.empty() || answer.status == 0) return refused(kNoResponse, url + " " + answer.error);
         if (!local && !answer.url.empty()) {
@@ -381,25 +359,9 @@ PageResponse NetBroker::perform(const FrameRecord& record, const PageRequest& as
         if (crossed && !noCors && !Sec::corsAllows(answer.headers, requestOrigin, include))
             return refused("CORS: the server does not allow this page to read the answer", url + " for " + requestOrigin);
 
-        if (const std::set<std::string> locations = headerValues(answer.headers, "location");
-            !local && isRedirect(answer.status) && !locations.empty()) {
-            if (hop >= kMaxRedirects) return refused("Too many redirects", url);
-            if (locations.size() > 1) return refused("Redirected to two URLs", url);
-            const std::string& location = *locations.begin();
-            const std::string next = Sec::resolveUrl(url, location);
-            if (next.empty()) return refused("Redirected to an invalid URL", location);
-            const bool leaves = !Sec::sameOrigin(url, next);
-            if (leaves && !record.sameOriginAs(url)) originTainted = true;
-            if (leaves) dropHeaders(request.headers, {"authorization"});
-            if (((answer.status == 301 || answer.status == 302) && request.method == "POST") ||
-                (answer.status == 303 && request.method != "GET" && request.method != "HEAD")) {
-                request.method = "GET";
-                request.body.clear();
-                dropHeaders(request.headers, {"content-encoding", "content-language", "content-location", "content-type"});
-                dropStored = true;
-            }
-            dropStored = dropStored && !leaves;   // (no site decides about what another one stored)
-            url = next;
+        if (!local && redirects(answer)) {
+            std::string why, detail;
+            if (!followRedirect(answer, record, request, url, state, why, detail)) return refused(why, detail);
             continue;
         }
 

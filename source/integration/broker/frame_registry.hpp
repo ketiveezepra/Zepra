@@ -13,9 +13,11 @@
 
 #pragma once
 
+#include "frame_policy.hpp"
 #include "security_policy.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -78,6 +80,10 @@ struct FrameRecord {
     bool aroundKnown = false;
     /// It or a page around it came over https: what it asks for over http is mixed content
     bool insideSecurePage = false;
+    /// Its Content-Security-Policy about frames, that of its <meta> elements too
+    FramePolicy::ContentPolicies framePolicies;
+    /// The origins of the pages around it, the next one's first ("null": opaque)
+    std::vector<std::string> ancestorOrigins;
     uint64_t documentSeq = 0;   ///< set by commit(): later documents have higher numbers
 
     /// The record of a document at `url`. `opaqueOrigin`: sandboxed without allow-same-origin
@@ -99,6 +105,9 @@ struct FrameRecord {
     std::string rulesUrl() const;
     /// Whose requests these are for Origin and Referer: kOpaqueInitiator for an opaque origin
     std::string initiatorUrl() const;
+    /// Its origin as an Origin header says it: "null" for an opaque one, a
+    /// local file and a browser page, whose origin means nothing to a server
+    std::string requestOrigin() const;
     /// Whether `target` is mixed content for the document, by the pages around it too
     Security::MixedContent mixedContent(const std::string& target, Security::RequestKind kind) const;
     /// The part of the HTTP cache its requests use: another site's page never
@@ -109,6 +118,8 @@ struct FrameRecord {
     /// Which documents it shares decoded pictures with: those of its origin
     /// with the same site around them. "" when with no other one.
     std::string imagePartition() const;
+    /// The ancestorOrigins of a document in one of its frames
+    std::vector<std::string> frameAncestors() const;
     /// siteOf() the document, "" for an opaque origin
     std::string ownSite() const;
 };
@@ -124,6 +135,10 @@ std::string documentCachePartition(const std::string& url);
 /// Whether the policy (origins) and the network and cookie code read the same
 /// host out of an http(s) or ws(s) URL. One they read differently is never used.
 bool hostIsUnambiguous(const std::string& url);
+
+/// The one form of a URL that is judged and then sent: its host in ASCII,
+/// without userinfo and fragment
+std::string settledUrl(const std::string& resolved);
 
 /// Safe to call from any thread.
 class FrameRegistry {
@@ -143,8 +158,16 @@ public:
     /// but a fragment. (One without a URL of its own keeps the one it inherited.)
     bool setDocumentUrl(FrameToken token, const std::string& url);
 
+    /// The document has these policies besides those it was registered with (a
+    /// <meta> was found). It never loses one.
+    void addFramePolicies(FrameToken token, const FramePolicy::ContentPolicies& policies);
+
     /// The document is gone; its token is refused from now on, and never handed out again
     void revoke(FrameToken token);
+
+    /// Called with every token that was revoked, once it is refused, on the
+    /// thread that revoked it. One listener; set it before the first document.
+    void onRevoked(std::function<void(FrameToken)> listener);
 
     /// A copy of the document's record, or nothing for an unknown or revoked token
     std::optional<FrameRecord> lookup(FrameToken token) const;
@@ -154,6 +177,7 @@ private:
     std::unordered_map<uint64_t, FrameRecord> records_;
     std::unordered_set<uint64_t> issued_;   // every token ever handed out
     uint64_t nextSeq_ = 1;
+    std::function<void(FrameToken)> revoked_;
 };
 
 } // namespace ZepraBrowser::Broker

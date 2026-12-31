@@ -266,6 +266,25 @@ TEST(SecurityReferrer, StrictOriginWhenCrossOrigin) {
     EXPECT_EQ(referrerFor("zepra://start", "https://b.test/"), "");
 }
 
+TEST(SecurityReferrer, UnderAPolicy) {
+    const std::string page = "https://u:p@a.test/p?q=1#f", whole = "https://a.test/p?q=1", origin = "https://a.test/";
+    const std::string same = "https://a.test/x", other = "https://b.test/", insecure = "http://b.test/";
+    struct { const char* policy; std::string same, other, insecure; } const cases[] = {
+        {"", whole, origin, ""}, {"no-such-policy", whole, origin, ""}, {"strict-origin-when-cross-origin", whole, origin, ""},
+        {"no-referrer", "", "", ""}, {"unsafe-url", whole, whole, whole}, {"origin", origin, origin, origin},
+        {"origin-when-cross-origin", whole, origin, origin}, {"same-origin", whole, "", ""},
+        {"strict-origin", origin, origin, ""}, {"no-referrer-when-downgrade", whole, whole, ""},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.policy);
+        EXPECT_EQ(referrerUnder(c.policy, page, same), c.same);
+        EXPECT_EQ(referrerUnder(c.policy, page, other), c.other);
+        EXPECT_EQ(referrerUnder(c.policy, page, insecure), c.insecure);
+        EXPECT_EQ(referrerUnder(c.policy, "file:///home/u/a.html", other), "");
+        EXPECT_EQ(referrerUnder(c.policy, "", other), "");
+    }
+}
+
 TEST(SecurityReferrer, InitiatorHeaders) {
     HeaderList get;
     applyInitiatorHeaders(get, "GET", "https://a.test/p", "https://a.test/q", RequestKind::Navigation);

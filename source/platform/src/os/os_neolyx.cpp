@@ -364,6 +364,11 @@ void setTimeouts(Socket s, int readMs, int writeMs) {
     (void)writeMs;
 }
 
+void setBlocking(Socket s, bool on) {
+    (void)s;
+    (void)on;
+}
+
 // No half-close syscall: close() ends the connection
 void shutdown(Socket s) { (void)s; }
 

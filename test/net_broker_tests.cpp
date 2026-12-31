@@ -1205,6 +1205,53 @@ TEST_F(NetBrokerTest, ANetworkErrorSaysNothing) {
 }
 
 // ---------------------------------------------------------------------------
+// Event streams (more in stream_broker_tests.cpp)
+// ---------------------------------------------------------------------------
+
+TEST_F(NetBrokerTest, AStreamGoesByTheRulesOverItsOwnTransport) {
+    std::vector<TransportRequest> asked;
+    std::function<void()> meanwhile;
+    const NetBroker::Transport wire = [&](const TransportRequest& request) {
+        asked.push_back(request);
+        if (meanwhile) meanwhile();
+        return answer("", {{"Content-Type", "text/event-stream"}, {"Access-Control-Allow-Origin", "*"}});
+    };
+    using Outcome = StreamAnswer::Outcome;
+    const auto open = [&](FrameToken token, const std::string& url, std::string* why = nullptr) {
+        return broker.openEventStream(token, url, false, "9", wire, why);
+    };
+    const FrameToken token = site();
+    StreamAnswer got = open(token, "https://b.test/events");
+    EXPECT_EQ(got.outcome, Outcome::Open);
+    EXPECT_EQ(got.origin, "https://b.test");
+    ASSERT_EQ(asked.size(), 1u);   // (Last-Event-ID asks for no preflight)
+    EXPECT_EQ(header(asked[0].headers, "Origin"), "https://a.test");
+    EXPECT_FALSE(asked[0].sendCookies);
+    asked.clear();
+
+    // Only the web has streams, also for a page that may show local files
+    FrameRecord local = FrameRecord::forDocument(1, 1, "file:///home/me/page.html", true, "file:///home/me/page.html");
+    local.localFolder = "file:///home/me/";
+    const FrameToken file = frames.commit(local);
+    for (const FrameToken asker : {token, file}) {
+        for (const char* url : {"data:text/event-stream,data:x", "file:///home/me/events", "http://b.test/events", "blob:x"}) {
+            if (asker == file && std::string(url).rfind("http", 0) == 0) continue;   // (not a secure page)
+            std::string why;
+            EXPECT_EQ(open(asker, url, &why).outcome, Outcome::NoAnswer) << url;
+            EXPECT_NE(why, "");
+        }
+    }
+    EXPECT_EQ(open(FrameToken(), "https://a.test/events").outcome, Outcome::NoAnswer);
+    EXPECT_TRUE(asked.empty());
+
+    meanwhile = [&] { frames.revoke(token); };
+    got = open(token, "https://a.test/events");
+    EXPECT_EQ(got.outcome, Outcome::NoAnswer);
+    EXPECT_EQ(got.origin, "");
+    EXPECT_TRUE(sent.empty());   // nothing went over the other transport
+}
+
+// ---------------------------------------------------------------------------
 // Cookies
 // ---------------------------------------------------------------------------
 
