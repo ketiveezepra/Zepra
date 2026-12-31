@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 #include "runtime/objects/value.hpp"
 #include <cmath>
+#include <cstring>
+#include <initializer_list>
 #include <limits>
 
 using namespace Zepra::Runtime;
@@ -349,4 +351,23 @@ TEST(ValueTests, TruthyValues) {
     EXPECT_TRUE(Value::number(-1.0).isTruthy());
     EXPECT_TRUE(Value::number(0.1).isTruthy());
     EXPECT_TRUE(Value::symbol(0).isTruthy());
+}
+
+// Other values live in the payloads of NaNs, and a page can choose a NaN's bits
+TEST(ValueTests, EveryNaNIsTheNumberNaN) {
+    for (uint64_t bits : std::initializer_list<uint64_t>{0x7FF8000000000000, 0xFFF8000000000000, 0x7FF0000000000001, 0x7FF9000000000000,
+                                                         0x7FF9000000000001, 0x7FFA000000000000, 0x7FFB000000000000, 0x7FFC000000001000,
+                                                         0xFFFC000000001000, 0x7FFD000000001000, 0x7FFE000000000001, 0x7FFF000000000000}) {
+        double number;
+        std::memcpy(&number, &bits, sizeof(number));
+        const Value v = Value::number(number);
+        EXPECT_TRUE(v.isNumber()) << std::hex << bits;
+        EXPECT_FALSE(v.isUninitialized()) << std::hex << bits;
+        EXPECT_TRUE(std::isnan(v.asNumber())) << std::hex << bits;
+    }
+    // A float's NaN widens to one of those
+    const uint32_t bits = 0x7FE00001;
+    float number;
+    std::memcpy(&number, &bits, sizeof(number));
+    EXPECT_TRUE(Value::number(number).isNumber());
 }

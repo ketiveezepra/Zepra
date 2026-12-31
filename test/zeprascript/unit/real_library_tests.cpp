@@ -93,6 +93,17 @@ TEST_F(RealLibraries, TemplateLiteralUsesToString) {
     EXPECT_EQ(run(R"JS(var n = 0; var q = { toString() { n++; return 'x' } }; r = `${q}${q}` + n;)JS"), "xx2");
 }
 
+// Any NaN in the bytes is a number: the engine keeps other values in the
+// payloads of NaNs, so one read as it is was a pointer of the script's choice
+TEST_F(RealLibraries, NaNsReadFromABufferAreNumbers) {
+    EXPECT_EQ(run(R"JS(var b = new ArrayBuffer(8), u = new Uint32Array(b), f = new Float64Array(b), s = new Float32Array(b), out = [];
+                       [0x7FFC0000, 0x7FFD0000, 0x7FFE0000, 0x7FFF0000, 0x7FF90000, 0xFFFC0000, 0x7FE00001, 0xFFE00001].forEach(function (h) {
+                         u[0] = 16; u[1] = h;
+                         [f[0], s[1], new DataView(b).getFloat64(0, true), new DataView(b).getFloat32(4, true)].forEach(function (x) {
+                           if (typeof x !== 'number' || x === x && Math.abs(x) < 1e300) out.push(h.toString(16) + typeof x); }); });
+                       r = out.join() + '.';)JS"), ".");
+}
+
 TEST_F(RealLibraries, TemplateLiteralOfSymbolThrows) {
     EXPECT_EQ(run(R"JS(try { `${Symbol('x')}`; r = 'no' } catch (e) { r = e.name })JS"), "TypeError");
     EXPECT_EQ(run(R"JS(try { `a${{ toString() { return Symbol() } }}`; r = 'no' } catch (e) { r = e.name })JS"),
