@@ -837,6 +837,10 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/${page}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserLayout.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
     endforeach()
+    # Which pages that came from a form a background tab may drop
+    add_test(NAME BrowserLayout.tab_unload
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/tab_unload_test.py $<TARGET_FILE:zepra_browser>)
+    set_tests_properties(BrowserLayout.tab_unload PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200 RESOURCE_LOCK xvfb_harness)
     # <iframe> and <frame>: loading, origins, sandbox, cookies, painting and input
     add_test(NAME BrowserLayout.frames
              COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/frames_test.py $<TARGET_FILE:zepra_browser>)

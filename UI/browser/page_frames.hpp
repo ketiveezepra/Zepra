@@ -250,7 +250,7 @@ struct FramePage {
     FramePolicy::SandboxLimits limits;     ///< the same sandbox, what the browser alone has to know
     bool blank = true;                     ///< the document is an empty about:blank
     bool errorPage = false;                ///< the document is the browser's: what was to come did not load
-    bool scriptsWanted = false;            ///< a script asked for the blank page's window
+    bool scriptsWanted = false;            ///< something needs the window of a page that waits for one
 
     // The element's attributes as last looked at
     bool attributesRead = false, hasSrcdoc = false;
@@ -902,7 +902,36 @@ static bool frameShowsDocument(int pageId, uint64_t documentId) {
     const FramePage* frame = framePage(pageId);
     return frame && frame->documentId == documentId;
 }
-static bool frameWaitsForScripts() { return g_frame && g_frame->blank && !g_frame->scriptsWanted; }
+/// Whether anything in a document runs script, plays, or has a page of its
+/// own to wait for
+static bool needsScripts(const DOMNode* node) {
+    for (const auto& child : node->childNodes()) {
+        if (child->nodeType() == NodeType::Element) {
+            const auto* element = static_cast<const DOMElement*>(child.get());
+            const std::string& tag = element->tagName();
+            for (const char* name : {"script", "video", "audio", "iframe", "frame", "object", "embed"})
+                if (strcasecmp(tag.c_str(), name) == 0) return true;
+            for (const auto& attribute : element->attributes())
+                if (strncasecmp(attribute.first.c_str(), "on", 2) == 0) return true;
+        }
+        if (!child->childNodes().empty() && needsScripts(child.get())) return true;
+    }
+    return false;
+}
+/// A script context costs megabytes, and most of the frames of an advert are
+/// pages without a script. The frame in place gets one when its document needs
+/// it (`parsed`: all of it is there), and otherwise once a script reaches for
+/// its window (contextOf) or the user turns to it (wakeFrameScripts).
+static bool frameWaitsForScripts(bool parsed) {
+    if (!g_frame || g_frame->scriptsWanted) return false;
+    return g_frame->blank || (parsed && !needsScripts(g_document.get()));
+}
+/// The document of the frame in place is there, without a window whose load event would say so
+static void frameLoadedWithoutScripts() {
+    if (!g_frame || g_frame->blank) return;
+    if (g_frame->loading) g_frame->loadEventDue = true;
+    if (PageResources* res = activePageResources()) res->styles->takeLinkEvents();   // no one listens
+}
 static bool showsErrorPage() {
     if (g_frame) return g_frame->errorPage;
     const Tab* tab = tabById(g_activeTabId);
@@ -1048,7 +1077,7 @@ static NavigationAnswer requestNavigation(int source, int target, const std::str
             if (scheme == "javascript") return refuse("script of another page");
         }
         if (!ZepraBrowser::UA::allowScriptNavigation(target)) return NavigationAnswer::Refused;
-        if (post) g_pendingSubmission = {url, false, target, true, *post, asking.initiator, history != HistoryHandling::Push};
+        if (post) g_pendingSubmission = {url, false, target, true, *post, asking.initiator, history != HistoryHandling::Push, from != nullptr};
         else g_pendingScriptNavigation = {url, target, asking.initiator, history != HistoryHandling::Push};
         NXRender::requestFrame();
         return NavigationAnswer::Started;
@@ -1762,13 +1791,14 @@ public:
             parseWithWebCore(kBlankPage);
         } else {
             PageLoad& load = g_pageLoads[pageId];
-            if (!load.html) load.html = std::make_shared<const std::string>(kBlankPage);
+            if (!load.html) load.html = std::make_shared<const std::string>(frame->blank ? kBlankPage : "");
             load.url = g_currentUrl;
             load.pageId = frame->documentId;
             load.token = pageToken();
             startPageScripts(pageId, load);
         }
-        pumpPageLoad();   // a blank page is complete at once
+        // A page without scripts is complete at once (a turn may end early)
+        for (int turns = 0; turns < 3 && g_scriptContext && (turns == 0 || g_pageLoads.count(pageId)); ++turns) pumpPageLoad();
         return g_scriptContext.get();
     }
     std::string originOf(FrameId frame) override { return serializedOriginOf((int)frame); }
@@ -2066,16 +2096,16 @@ static void stepFrame(FramePage& frame, double now) {
                 g_scriptContext->viewportScrollSettled();
             }
             g_scriptContext->runAnimationFrames();
-            if (g_layoutRoot) {
-                {
-                    OwnChanges animated;
-                    g_animations->tick(g_frameTimeMs);
-                }
-                Zepra::WebCore::CSSAnimationEvent event;
-                for (size_t n = g_animations->queuedEvents(); n > 0 && g_animations->nextEvent(event); --n)
-                    g_scriptContext->fireAnimationEvent(event.target, event.type, event.name, event.elapsedSeconds);
-            }
         }
+    }
+    if (shown && !frame.dead && g_layoutRoot) {
+        {
+            OwnChanges animated;
+            g_animations->tick(g_frameTimeMs);
+        }
+        Zepra::WebCore::CSSAnimationEvent event;
+        for (size_t n = g_animations->queuedEvents(); n > 0 && g_animations->nextEvent(event); --n)
+            if (g_scriptContext) g_scriptContext->fireAnimationEvent(event.target, event.type, event.name, event.elapsedSeconds);
     }
     if (frame.dead) return;
     if (g_layoutRoot && g_document) settleFrame();
@@ -2180,10 +2210,11 @@ static void addFramesDemand(ZepraBrowser::FrameSchedule::Demand& demand) {
         if (frame->dead || frame->tab != g_activeTabId) continue;
         if (frame->element && frameWaits(*frame)) demand.animating = true;
         const ScriptContext* scripts = frame->slot.scriptContext.get();
+        const bool shown = frameShown(*frame);
+        if (shown && frame->slot.layoutRoot && frame->animations && frame->animations->active()) demand.animating = true;
         if (!scripts) continue;
-        if (frameShown(*frame)) {
-            if (scripts->wantsFrame() || (frame->slot.layoutRoot && frame->animations && frame->animations->active()))
-                demand.animating = true;
+        if (shown) {
+            if (scripts->wantsFrame()) demand.animating = true;
             demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, scripts->nextTimerDeadlineMs());
         } else {
             demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, unpaintedTurnAt(*frame));
@@ -2361,11 +2392,20 @@ static int pageAround(int pageId) {
     return frame ? frame->parent : 0;
 }
 
+/// The user turns to a page: one that waited for a reason to have a window has it now
+static void wakeFrameScripts(int pageId) {
+    const FramePage* frame = framePage(pageId);
+    if (!frame || frame->dead || !frame->element || frame->blank) return;
+    const PageParts page = partsOf(pageId);
+    if (page.document && page.layoutRoot && !page.scripts) frameHost().contextOf((FrameId)pageId);
+}
+
 /// The user pressed on a page: the field that had focus in another one loses
 /// it, and the frame elements around the page get it
 static void moveFocusToPage(int pageId) {
     if (g_frames.empty()) return;
     if (pageId == 0) pageId = frontTabId();
+    wakeFrameScripts(pageId);
     const int before = focusedPageId();
     if (before == pageId) return;
     bool around = false;

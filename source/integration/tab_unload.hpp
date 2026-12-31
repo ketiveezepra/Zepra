@@ -24,6 +24,21 @@ struct TabState {
     bool openWebSocket = false;   // a WebSocket of the page or its workers is not closed: a reload loses the session
 };
 
+/// A POST that brings a tab its next page
+struct Post {
+    /// The user clicked or typed in the page that sends it, or in one that led
+    /// there from the address they asked for; or the page is not known
+    bool userActed = false;
+    bool toOwnAddress = false;    // it goes to the address of the page that sends it
+};
+
+/// Whether loading its address again would lose the page a POST brings
+/// (TabState::fromPost). Not so when a page sends a form back to its own
+/// address and the user did nothing since they asked for that address, as a
+/// site's check of the browser does before it lets the page through. A bank's
+/// page that sends itself on after "Pay" on the page before is the user's.
+bool answersUser(const Post& post);
+
 struct Memory {
     uint64_t totalKb = 0;         // 0: not known, so never under pressure
     uint64_t availableKb = 0;
@@ -35,6 +50,8 @@ struct Options {
     double pressureAvailable = 0.15;        // less than this share of memory left is pressure
 };
 
+/// What keeps a tab's page however long it was idle; null when it may go
+const char* keptBecause(const TabState& tab);
 /// Whether the tab may be unloaded at all, however long it was idle
 bool canUnload(const TabState& tab);
 

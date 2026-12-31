@@ -9,9 +9,21 @@
 
 namespace ZepraBrowser::TabUnload {
 
-bool canUnload(const TabState& tab) {
-    return tab.hasPage && !tab.active && !tab.loading && !tab.playingMedia && !tab.unsavedInput && !tab.fromPost &&
-           !tab.openWebSocket;
+const char* keptBecause(const TabState& tab) {
+    if (tab.active) return "it is the one in front";
+    if (!tab.hasPage) return "it has none";
+    if (tab.loading) return "it is loading";
+    if (tab.playingMedia) return "it plays";
+    if (tab.unsavedInput) return "the user typed in it";
+    if (tab.fromPost) return "it answers a form";
+    if (tab.openWebSocket) return "a WebSocket is open";
+    return nullptr;
+}
+
+bool canUnload(const TabState& tab) { return !keptBecause(tab); }
+
+bool answersUser(const Post& post) {
+    return post.userActed || !post.toOwnAddress;
 }
 
 bool underPressure(const Memory& memory, const Options& options) {

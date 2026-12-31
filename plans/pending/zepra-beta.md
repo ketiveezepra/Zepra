@@ -646,6 +646,23 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     collections were merged in.
   - Left with 10 loaded sites, largest first: selectors 25 MB, declaration values 16, custom-property maps 14.
     **The 300 MB does not come from style**: with nine tabs unloaded the open page is BBC News.
+- **1.4s Frames without scripts, and tabs that never unloaded (M).** The release check of 30 December had 10 sites at
+  945 and 1,000 MB, after iframes began to load. Written and tested on Linux on 31 December.
+  - A frame whose document has no script, `on…` attribute, media or frame of its own gets a script context only when a
+    script reaches for its window or the user turns to it. On BBC News about 40 frames were such pages, on Stack
+    Overflow about 55. 40 of them on a test page: 163 and 165 MB, with a handler in each 305 and 307 (3.5 MB a frame).
+  - A tab whose page a site's check of the browser fetched with a form (Stack Overflow, Cloudflare) counted as the
+    answer to the user's form and was never unloaded. It may go when the form went back to the page's own address and
+    the user did nothing since asking for that address. After a click on the way there it stays, as a payment's page
+    must; so a site reached by a link that runs such a check stays loaded too. The log says why a tab is kept.
+  - Pictures that arrive after their page is gone, and the 48 MB of SVG and gradient textures, go when pages close.
+  - **Result, Release, 10 sites, `--unload 20` (MB).** One run before, two after: open 1,242, then 909 and 902; after
+    closing 431, then 349 and 352. **Neither target is met** (550, about 260). A third run after gave 860 and does not
+    count: Stack Overflow stayed at its check.
+  - Checks: 1,639 of 1,639 tests, with new cases in `frames_test.py` and the new `tab_unload_test.py`. Not run: an ASan
+    build, macOS, Windows, the 25-site sweep.
+  - Left: BBC News adds about 300 MB as the open page, and leaves more behind when closed than on 26 December
+    (333 MB against 211 on 30 December); the cause is not found.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
