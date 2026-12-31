@@ -786,6 +786,9 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
             -P "${CMAKE_SOURCE_DIR}/cmake/windows_runtime.cmake"
         VERBATIM
     )
+    # It runs after linking: link again when the script changes
+    set_property(TARGET ${EXECUTABLE_NAME} APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/windows_runtime.cmake")
 endif()
 
 

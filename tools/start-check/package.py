@@ -62,14 +62,20 @@ def windows(build: Path, out: Path):
     app.mkdir(parents=True)
     shutil.copy2(build / "bin" / "zepra_browser.exe", app)
     # The build puts the DLLs and the time zones beside the program (cmake/windows_runtime.cmake)
-    for dll in (build / "bin").glob("*.dll"):
-        shutil.copy2(dll, app)
+    # Only what the program names, and those DLLs in turn: other files there may be old
     shutil.copytree(build / "bin" / "zoneinfo", app / "zoneinfo")
-    beside = {p.name.lower() for p in app.glob("*.dll")}
     system = Path(os.environ["SystemRoot"]) / "System32"
-    for file in [app / "zepra_browser.exe", *app.glob("*.dll")]:
+    todo, beside = [app / "zepra_browser.exe"], set()
+    while todo:
+        file = todo.pop()
         for name in dlls_named_in(file):
-            if not (name.lower() in beside or name.lower().startswith("api-ms-win-") or (system / name).is_file()):
+            if name.lower() in beside or name.lower().startswith("api-ms-win-"):
+                continue
+            if (build / "bin" / name).is_file():
+                shutil.copy2(build / "bin" / name, app)
+                beside.add(name.lower())
+                todo.append(app / name)
+            elif not (system / name).is_file():
                 raise SystemExit(f"error: {file.name} needs {name}, which the build did not put beside it")
     copy_data(app / "resources", app / "legal")
     print("DLLs:", ", ".join(sorted(beside)))

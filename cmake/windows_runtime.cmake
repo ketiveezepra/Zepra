@@ -43,7 +43,8 @@ while(TODO)
     endforeach()
 endwhile()
 if(MISSING)
-    message(WARNING "The program will not start without these DLLs, which were not found: ${MISSING}")
+    message(WARNING "The program will not start without these DLLs, which were not found: ${MISSING}. "
+                    "Install them, delete ${PROGRAM} and build again")
 endif()
 
 if(EXISTS "${PREFIX}/share/zoneinfo/Asia/Kolkata")
@@ -52,5 +53,5 @@ if(EXISTS "${PREFIX}/share/zoneinfo/Asia/Kolkata")
         PATTERN "posix" EXCLUDE PATTERN "right" EXCLUDE)
 else()
     message(WARNING "No tz database in ${PREFIX}/share/zoneinfo (MSYS2 package tzdata): "
-                    "web pages will know no time zone but UTC")
+                    "web pages will know no time zone but UTC. Install it, delete ${PROGRAM} and build again")
 endif()
