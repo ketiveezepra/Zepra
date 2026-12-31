@@ -749,6 +749,12 @@ if(OPENSSL_FOUND)
     target_link_libraries(${EXECUTABLE_NAME} ${OPENSSL_LIBRARIES})
 endif()
 
+# macOS: the authorities for https come from the keychain
+if(APPLE)
+    target_sources(${EXECUTABLE_NAME} PRIVATE source/platform/src/os/macos/system_certificates.cpp)
+    target_link_libraries(${EXECUTABLE_NAME} "-framework Security" "-framework CoreFoundation")
+endif()
+
 # Compiler flags
 target_compile_options(${EXECUTABLE_NAME} PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8>
