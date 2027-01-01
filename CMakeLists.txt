@@ -751,6 +751,12 @@ if(OPENSSL_FOUND)
     target_link_libraries(${EXECUTABLE_NAME} ${OPENSSL_LIBRARIES})
 endif()
 
+# macOS: the authorities for https come from the keychain
+if(APPLE)
+    target_sources(${EXECUTABLE_NAME} PRIVATE source/platform/src/os/macos/system_certificates.cpp)
+    target_link_libraries(${EXECUTABLE_NAME} "-framework Security" "-framework CoreFoundation")
+endif()
+
 # Compiler flags
 target_compile_options(${EXECUTABLE_NAME} PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /utf-8>
@@ -770,45 +776,21 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     message(STATUS "MinGW detected: statically linking libgcc/libstdc++/winpthread")
 endif()
 
-# Post-build: copy required DLLs to output directory (OpenSSL, FreeType, etc.)
+# Post-build: what the program needs and Windows does not have, beside it: the DLLs
+# it names (and those they name), and the tz database for Intl.DateTimeFormat
 if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
-    # Find the MinGW bin directory from the compiler path
     get_filename_component(MINGW_BIN_DIR ${CMAKE_CXX_COMPILER} DIRECTORY)
-    set(RUNTIME_DLLS
-        "libssl-3-x64.dll"
-        "libcrypto-3-x64.dll"
-        "libfreetype-6.dll"
-        "libharfbuzz-0.dll"
-        "zlib1.dll"
-        "libpng16-16.dll"
-        "libbz2-1.dll"
-        "libbrotlicommon.dll"
-        "libbrotlidec.dll"
-        "libgraphite2.dll"
-        "libintl-8.dll"
-        "libiconv-2.dll"
-        "libglib-2.0-0.dll"
-        "libpcre2-8-0.dll"
-        "libwebp-7.dll"
-        "libwebpdemux-2.dll"
-        "libsharpyuv-0.dll"
-        # The exe links libgcc/libstdc++ statically, but the MSYS2 DLLs above
-        # (harfbuzz, graphite2) import them, and -Bstatic does not stick for
-        # winpthread once a dependency pulls -lpthread
-        "libwinpthread-1.dll"
-        "libgcc_s_seh-1.dll"
-        "libstdc++-6.dll"
+    add_custom_command(TARGET ${EXECUTABLE_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            "-DPROGRAM=$<TARGET_FILE:${EXECUTABLE_NAME}>"
+            "-DTOOLCHAIN=${MINGW_BIN_DIR}"
+            "-DOBJDUMP=${CMAKE_OBJDUMP}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/windows_runtime.cmake"
+        VERBATIM
     )
-    foreach(DLL ${RUNTIME_DLLS})
-        if(EXISTS "${MINGW_BIN_DIR}/${DLL}")
-            add_custom_command(TARGET ${EXECUTABLE_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${MINGW_BIN_DIR}/${DLL}"
-                    "$<TARGET_FILE_DIR:${EXECUTABLE_NAME}>"
-                COMMENT "Copying ${DLL}"
-            )
-        endif()
-    endforeach()
+    # It runs after linking: link again when the script changes
+    set_property(TARGET ${EXECUTABLE_NAME} APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/windows_runtime.cmake")
 endif()
 
 

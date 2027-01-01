@@ -7,7 +7,8 @@
  * @brief Date and time formatting for Intl.DateTimeFormat (ECMA-402 section 11)
  *
  * Gregorian calendar only. Time zones come from the platform's tz database
- * (/usr/share/zoneinfo, read when a zone is first used); where there is none,
+ * (/usr/share/zoneinfo; on Windows zoneinfo/ beside the program), read when a
+ * zone is first used; where there is none,
  * only UTC and fixed offsets ("+05:30") are known.
  */
 
@@ -29,7 +30,7 @@ struct ZoneOffset {
 bool canonicalTimeZone(const std::string& name, std::string& canonical);
 /// The offset of a canonical zone at an instant (milliseconds since the epoch)
 ZoneOffset zoneOffsetAt(const std::string& zone, double epochMs);
-/// The zone of the host (TZ, else /etc/localtime), "UTC" when it cannot be told
+/// The zone of the host (TZ, else /etc/localtime or Windows' setting), "UTC" when it cannot be told
 std::string hostTimeZone();
 /// The zone identifiers of the tz database, sorted; just "UTC" without one
 std::vector<std::string> timeZoneNames();

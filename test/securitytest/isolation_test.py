@@ -349,7 +349,10 @@ onscroll = function () { if (scrollY > 50 && !told) { told = true; say('scroll',
 onload = function () {
   var kept = localStorage.getItem('kept'), visits = +sessionStorage.getItem('visits') + 1;
   localStorage.setItem('kept', 'value'); sessionStorage.setItem('visits', visits);
-  document.fonts.load('20px Served').then(function () { setTimeout(function () {
+  // The font may come after load: document.fonts.load() does not wait for it yet
+  var looks = 0;
+  document.fonts.load('20px Served').then(function tell() { setTimeout(function () {
+    if (id('wide').offsetWidth !== id('narrow').offsetWidth && ++looks < 15) return tell();
     say('loaded', JSON.stringify({visits: visits, kept: kept, cookie: document.cookie, width: getComputedStyle(id('styled')).width,
       image: [id('image').naturalWidth, id('image').naturalHeight], font: id('wide').offsetWidth === id('narrow').offsetWidth,
       host: location.hostname, focus: document.hasFocus(), view: [innerWidth, innerHeight, devicePixelRatio], zone: new Date(0).getTimezoneOffset()}));

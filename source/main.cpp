@@ -66,6 +66,8 @@
 #include <malloc.h>
 #endif
 
+#include "platform/system_certificates.h"
+
 #ifdef _WIN32
 #include <winsock2.h>
 #pragma comment(lib, "ws2_32.lib")
@@ -96,6 +98,7 @@ static void tuneAllocator() {
 
 int main(int argc, char* argv[]) {
     tuneAllocator();
+    Zepra::Platform::useSystemCertificates();
 #ifdef ZEPRA_PAGE_PROCESS
     // One page, for the browser that started this process
     if (argc > 1 && std::string(argv[1]) == "--page-process") zepra_page_main();

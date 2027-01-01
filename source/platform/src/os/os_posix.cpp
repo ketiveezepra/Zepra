@@ -156,6 +156,12 @@ bool readLink(std::string_view path, std::string& target) {
     return true;
 }
 
+std::string executablePath() {
+    std::string path;
+    readLink("/proc/self/exe", path);
+    return path;
+}
+
 // ---------------------------------------------------------------- paths
 
 namespace {

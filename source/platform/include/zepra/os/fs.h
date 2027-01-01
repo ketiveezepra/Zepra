@@ -39,6 +39,9 @@ bool writeFileAtomic(std::string_view path, std::string_view data);
 /// Where the symbolic link at path points, as it is stored. False when path
 /// is not a link or the system has no links (NeolyxOS).
 bool readLink(std::string_view path, std::string& target);
+/// The running program's file, with symbolic links resolved (/usr/bin/zepra-browser,
+/// an app bundle). "" when the system does not say (NeolyxOS).
+std::string executablePath();
 
 /// "a/b" + "c" -> "a/b/c"
 std::string joinPath(std::string_view a, std::string_view b);

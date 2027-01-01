@@ -161,6 +161,8 @@ bool readLink(std::string_view path, std::string& target) {
     return false;  // the VFS has no symbolic links
 }
 
+std::string executablePath() { return std::string(); }
+
 // ---------------------------------------------------------------- paths
 
 namespace {
