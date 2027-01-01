@@ -12,6 +12,11 @@ on:
       - 'tools/start-check/**'
       - 'source/nxrender-cpp/platform/windows_wgl.cpp'
       - 'source/nxrender-cpp/platform/macos_cocoa.mm'
+      # How it finds its files, libraries, time zones and certificates
+      - 'cmake/windows_runtime.cmake'
+      - 'source/platform/include/platform/resource_path.h'
+      - 'source/platform/src/os/os_common.cpp'
+      - 'source/platform/src/os/macos/**'
 
 concurrency:
   group: start-check-${{ github.ref }}
