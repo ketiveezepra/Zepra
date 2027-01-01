@@ -20,8 +20,13 @@
 #include <filesystem>
 #include <system_error>
 #if defined(_WIN32)
+#include <winsock2.h>   // before windows.h, which has an older one
+#include <windows.h>
 #include <io.h>
 #else
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -254,6 +259,33 @@ bool readLink(std::string_view path, std::string& target) {
         if (ec) return false;
         target = to.string();
         return !target.empty();
+    });
+}
+
+std::string executablePath() {
+    return guarded(std::string(), [] {
+#if defined(_WIN32)
+        // A path that does not fit fills the buffer: ask again with a larger one
+        for (std::wstring path(260, L'\0'); path.size() <= 65536; path.resize(path.size() * 2)) {
+            const DWORD length = ::GetModuleFileNameW(nullptr, &path[0], static_cast<DWORD>(path.size()));
+            if (length == 0) break;
+            if (length < path.size()) {
+                path.resize(length);
+                return std::filesystem::path(path).generic_string();
+            }
+        }
+#elif defined(__APPLE__)
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);   // asks for the size
+        std::string path(size, '\0');
+        if (size > 0 && _NSGetExecutablePath(&path[0], &size) == 0) {
+            path.resize(std::strlen(path.c_str()));
+            std::error_code ec;
+            const std::filesystem::path resolved = std::filesystem::weakly_canonical(path, ec);
+            return ec ? path : resolved.string();
+        }
+#endif
+        return std::string();
     });
 }
 

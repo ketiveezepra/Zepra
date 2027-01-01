@@ -24,8 +24,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-
-#include "platform/executable_path.h"
 #endif
 
 namespace Zepra::IntlCore {
@@ -77,8 +75,10 @@ int weekdayOfDays(long long days) { return static_cast<int>(((days % 7) + 11) % 
 // Windows has no tz database: the browser brings one, in zoneinfo/ beside the program
 const std::string& zoneDirectory() {
 #ifdef _WIN32
-    static const std::string directory =
-        (Zepra::Platform::executablePath().parent_path() / "zoneinfo").generic_string();
+    static const std::string directory = [] {
+        const std::string program = zepra::os::executablePath();
+        return program.substr(0, program.rfind('/') + 1) + "zoneinfo";
+    }();
 #else
     static const std::string directory = "/usr/share/zoneinfo";
 #endif

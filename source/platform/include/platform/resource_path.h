@@ -16,7 +16,7 @@
 #include <string>
 #include <system_error>
 
-#include "platform/executable_path.h"
+#include "zepra/os/fs.h"
 
 #ifndef ZEPRA_SOURCE_RESOURCES
 #  define ZEPRA_SOURCE_RESOURCES "resources"
@@ -39,7 +39,8 @@ inline std::string resourceDirectoryFor(const std::filesystem::path& exe, const 
 }
 
 inline const std::string& resourceDirectory() {
-    static const std::string dir = resourceDirectoryFor(executablePath(), ZEPRA_SOURCE_RESOURCES);
+    static const std::string dir = resourceDirectoryFor(
+        std::filesystem::path(zepra::os::executablePath()).make_preferred(), ZEPRA_SOURCE_RESOURCES);
     return dir;
 }
 

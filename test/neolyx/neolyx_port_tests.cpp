@@ -114,6 +114,14 @@ TEST(ZepraOs, FilesRoundTrip) {
     EXPECT_FALSE(zepra::os::readFile(moved, back));
 }
 
+TEST(ZepraOs, FindsTheRunningProgram) {
+    const std::string path = zepra::os::executablePath();
+    ASSERT_FALSE(path.empty());
+    EXPECT_EQ(path[0], '/');
+    EXPECT_TRUE(zepra::os::exists(path));
+    EXPECT_NE(path.find("neolyx_port_tests"), std::string::npos);
+}
+
 TEST(ZepraOs, JoinPath) {
     EXPECT_EQ(zepra::os::joinPath("/a/", "/b"), "/a/b");
     EXPECT_EQ(zepra::os::joinPath("/a", "b"), "/a/b");
